@@ -231,3 +231,4 @@ class ContextResponse(BaseModel):
     tool_action: str | None = None
     intent_latency_ms: float | None = None
     intent_warning: str | None = None
+    investigation_type: str | None = None

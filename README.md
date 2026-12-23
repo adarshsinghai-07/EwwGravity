@@ -99,6 +99,31 @@ EWW Gravity uses a two-stage **Hybrid Intent Detection** architecture (`ewwgravi
 
 ---
 
+## 23. Investigation Planner & Code Flow Analysis Engine (Phase 15)
+
+EWW Gravity includes an **Investigation Planner & Code Flow Analysis Engine** (`ewwgravity/context_engine/investigation/`) for structured, evidence-verified repository investigations using local Ollama (`qwen2.5-coder:7b`).
+
+### Supported Investigation Types
+
+1. **`PROJECT_OVERVIEW`** — e.g. *"Explain me about this project."*
+   - Inspects directory layout, languages, safe configuration manifests, dependencies, entry points, and cross-module imports.
+2. **`API_ANALYSIS`** — e.g. *"How does the refund API work?"*
+   - Locates matching route decorators/registrations, HTTP methods, handlers, auth/middleware checks, service calls, database operations, responses/errors, and tests, keeping multiple matching endpoints distinct.
+3. **`FUNCTION_CALL_ANALYSIS`** — e.g. *"When is the create_order function called?"*
+   - Locates the symbol definition, direct call sites, conditional execution branches, 2-hop caller chains, decorators/background dispatchers, imports, and related tests.
+4. **`EXECUTION_FLOW_ANALYSIS`** — e.g. *"Give me the flow of the admin order API."*
+   - Reconstructs sequential request flow from route/middleware/authorization through controller, service, DB operations, conditional branches, response generation, and error paths.
+
+### Architecture, Safety, and Integration
+
+- **Investigation Planner & Executor**: Plans ordered predefined operations (`INSPECT_PROJECT_STRUCTURE`, `SEARCH_ROUTES`, `FIND_SYMBOL_DEFINITION`, `FIND_SYMBOL_CALLERS`, `TRACE_SERVICE_AND_DB`, `FIND_MIDDLEWARE_AND_AUTH`, `FIND_RESPONSE_AND_ERRORS`, `FIND_RELATED_TESTS`) without letting the LLM run arbitrary code or commands.
+- **Relationship Analyzer**: Uses Python `ast` for Python modules and best-effort heuristic matching for JS/TS/Java/Go without forcing Python AST onto non-Python source.
+- **Evidence Verification**: `EvidenceVerifier` validates every file path and line range against real workspace files, separating confirmed relationships from inferred ones and blocking sensitive/outside files.
+- **Chat Mode & Agent Mode**: Chat Mode uses `InvestigationPipeline` strictly read-only with live TUI progress updates; `ManagerAgent.investigate_task(...)` reuses the same pipeline for pre-planning/pre-debugging analysis without bypassing `EWW_GRAVITY_PLAN.md` approval.
+- **Limitations**: Static call-site analysis inspects direct calls, decorators, and common dispatchers; dynamic reflection (`getattr`), runtime monkey-patching, or external scheduler triggers are marked as static analysis limitations rather than assuming a function is unused.
+
+---
+
 ## Development & Verification
 
 ```powershell

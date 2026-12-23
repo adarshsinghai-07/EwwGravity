@@ -72,7 +72,12 @@ from ewwgravity.core.ollama_client import (
 from ewwgravity.core.workspace import PathTraversalError, resolve_workspace_path
 
 if TYPE_CHECKING:
-    from ewwgravity.context_engine import ContextResponse, RoutingDecision
+    from ewwgravity.context_engine import (
+        ContextResponse,
+        InvestigationResult,
+        InvestigationType,
+        RoutingDecision,
+    )
     from ewwgravity.core.context import AppContext
     from ewwgravity.database.storage import WorkflowStorage
 
@@ -666,6 +671,29 @@ class ManagerAgent:
             progress_callback=on_progress,
             allow_llm_intent_fallback=allow_llm_intent,
             preclassified_decision=preclassified_decision,
+        )
+
+    async def investigate_task(
+        self,
+        instruction: str,
+        context: AppContext,
+        *,
+        client: OllamaClient | None = None,
+        investigation_type: InvestigationType | None = None,
+        on_progress: ProgressCallback | None = None,
+        allow_llm_intent: bool = True,
+    ) -> InvestigationResult:
+        """Run a structured read-only investigation before planning or editing."""
+        from ewwgravity.context_engine import ProjectContextEngine
+
+        engine = ProjectContextEngine(enable_persistent_cache=False)
+        return await engine.run_investigation(
+            instruction,
+            context=context,
+            ollama_client=client,
+            allow_llm_intent_fallback=allow_llm_intent,
+            investigation_type=investigation_type,
+            progress_callback=on_progress,
         )
 
     async def dispatch_explorer(

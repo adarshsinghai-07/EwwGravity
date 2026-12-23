@@ -79,6 +79,8 @@ _SEARCH_PHRASES = (
     "locate ",
     "which file",
     "across the project",
+    "give me the flow",
+    "flow of",
     "how does",
     "how do",
 )
@@ -94,6 +96,10 @@ _SEARCH_CONTEXT_HINTS = (
     "database",
     "auth",
     "login",
+    "api",
+    "endpoint",
+    "route",
+    "flow",
 )
 
 _AMBIGUOUS_PROJECT_CUES = (
@@ -126,6 +132,11 @@ _AMBIGUOUS_PROJECT_CUES = (
     "route",
     "handler",
     "functionality",
+    "api",
+    "middleware",
+    "refund",
+    "called",
+    "invoked",
 )
 
 

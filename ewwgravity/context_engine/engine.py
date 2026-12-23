@@ -28,6 +28,12 @@ from ewwgravity.context_engine.intent import (
     RoutingDecision,
     ToolAction,
 )
+from ewwgravity.context_engine.investigation import (
+    InvestigationPipeline,
+    InvestigationResult,
+    InvestigationStatus,
+    InvestigationType,
+)
 from ewwgravity.context_engine.models import (
     ChunkSummary,
     ContextResponse,
@@ -73,7 +79,11 @@ class ProjectContextEngine:
         self.intent_detector = IntentDetector(config=intent_config)
         self.file_resolver = FileResolver(config=self.config)
         self.code_analyzer = CodeAnalyzer(config=self.config)
+        self.investigation_pipeline = InvestigationPipeline(
+            explorer_config=self.config
+        )
         self.last_routing_decision: RoutingDecision | None = None
+        self.last_investigation_result: InvestigationResult | None = None
         self._metadata_cache: dict[tuple[Path, str], FileMetadata] = {}
         self._chunk_summary_memory_cache: dict[
             tuple[str, str, str, str], ChunkSummary
@@ -227,6 +237,49 @@ class ProjectContextEngine:
         self.last_routing_decision = decision
         return decision
 
+    async def run_investigation(
+        self,
+        query: str,
+        *,
+        context: AppContext,
+        previous_file: str | None = None,
+        ollama_client: OllamaClient | None = None,
+        allow_llm_intent_fallback: bool = True,
+        investigation_type: InvestigationType | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> InvestigationResult:
+        """Run a structured read-only Phase 15 Investigation for a query."""
+        workspace_info = validate_workspace(context.workspace_path)
+        if not workspace_info.is_valid:
+            raise ContextEngineError(workspace_info.status_message)
+
+        decision = await self.classify_intent(
+            query,
+            context=context,
+            previous_file=previous_file,
+            ollama_client=ollama_client,
+            allow_llm_fallback=allow_llm_intent_fallback,
+        )
+        estimator = TokenEstimator.from_ollama_config(context.ollama)
+        ctx_mgr = ContextManager(estimator)
+        budget = ctx_mgr.compute_budget(
+            system_base_text="",
+            history_messages=[],
+            user_query=query,
+        )
+        result = await self.investigation_pipeline.run(
+            query=query,
+            intent=decision.intent,
+            workspace_root=workspace_info.root,
+            available_tokens=budget.available_context_tokens,
+            previous_file=previous_file,
+            investigation_type=investigation_type,
+            progress_callback=progress_callback,
+            estimator=estimator,
+        )
+        self.last_investigation_result = result
+        return result
+
     async def prepare_context(
         self,
         query: str,
@@ -326,6 +379,64 @@ class ProjectContextEngine:
                 tool_action=decision.tool_action.value,
                 intent_latency_ms=decision.latency_ms,
                 intent_warning=decision.warning,
+            )
+
+        # Phase 15 Investigation Pipeline (Project Overview, API, Caller, Flow Analysis)
+        inv_type = self.investigation_pipeline.detect_investigation_type(
+            query, intent
+        )
+        if inv_type is not None and selected_file_override is None:
+            await emit("Understanding the question...")
+            budget = ctx_mgr.compute_budget(
+                system_base_text=system_base_text,
+                history_messages=history_messages or [],
+                user_query=intent.raw_query,
+            )
+            inv_result = await self.investigation_pipeline.run(
+                query=query,
+                intent=intent,
+                workspace_root=workspace_root,
+                available_tokens=budget.available_context_tokens,
+                previous_file=previous_file,
+                investigation_type=inv_type,
+                progress_callback=emit,
+                estimator=estimator,
+            )
+            self.last_investigation_result = inv_result
+            if inv_result.status == InvestigationStatus.NEEDS_CLARIFICATION:
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.COMPLETED,
+                    direct_reply=inv_result.plan.clarification_prompt
+                    or inv_result.assembled_context_block,
+                    progress_events=progress_events,
+                    requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
+                    investigation_type=inv_type.value,
+                )
+
+            used_tokens = min(
+                estimator.estimate_text(
+                    inv_result.assembled_context_block, is_code=True
+                ),
+                budget.available_context_tokens,
+            )
+            return ContextResponse(
+                intent=intent,
+                status=ContextStatus.COMPLETED,
+                system_context_block=inv_result.assembled_context_block,
+                progress_events=progress_events,
+                token_budget=budget.model_copy(
+                    update={"used_context_tokens": used_tokens}
+                ),
+                requires_llm=True,
+                intent_strategy=decision.strategy,
+                tool_action=decision.tool_action.value,
+                intent_latency_ms=decision.latency_ms,
+                intent_warning=decision.warning,
+                investigation_type=inv_type.value,
             )
 
         # Resolve target file when request names or selects one.
