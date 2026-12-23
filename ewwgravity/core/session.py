@@ -53,6 +53,10 @@ class SessionInfo(BaseModel):
     messages: list[SessionMessage] = Field(default_factory=list)
     agent_tasks: list[AgentTask] = Field(default_factory=list)
     managed_tasks: list[Any] = Field(default_factory=list)
+    selected_context_file: str | None = None
+    pending_file_choices: list[str] = Field(default_factory=list)
+    pending_file_question: str | None = None
+    active_source_view: dict[str, Any] | None = None
 
 
 class SessionManager:
@@ -81,6 +85,47 @@ class SessionManager:
     def managed_tasks(self) -> list[Any]:
         """Return all structured Manager Agent tasks recorded in this session."""
         return list(self._session.managed_tasks)
+
+    @property
+    def selected_context_file(self) -> str | None:
+        """Return the last explicitly resolved or user-selected workspace file."""
+        return self._session.selected_context_file
+
+    def set_selected_context_file(self, relative_path: str | None) -> None:
+        """Persist the active file choice for follow-up questions in this session."""
+        self._session.selected_context_file = relative_path
+
+    def set_pending_file_disambiguation(
+        self, question: str, choices: list[str]
+    ) -> None:
+        """Record an ambiguous file selection prompt awaiting user choice."""
+        self._session.pending_file_question = question
+        self._session.pending_file_choices = list(choices)
+
+    def clear_pending_file_disambiguation(self) -> None:
+        """Clear pending ambiguous file choices once resolved or cancelled."""
+        self._session.pending_file_question = None
+        self._session.pending_file_choices = []
+
+    def set_active_source_view(
+        self,
+        *,
+        relative_path: str,
+        next_start_line: int,
+        page_size: int,
+        total_lines: int,
+    ) -> None:
+        """Track paginated source view position for Next Section navigation."""
+        self._session.active_source_view = {
+            "relative_path": relative_path,
+            "next_start_line": next_start_line,
+            "page_size": page_size,
+            "total_lines": total_lines,
+        }
+
+    def clear_active_source_view(self) -> None:
+        """Clear paginated source view state."""
+        self._session.active_source_view = None
 
     def add_message(
         self,
@@ -141,4 +186,8 @@ class SessionManager:
         self._session.messages = [
             msg for msg in self._session.messages if msg.mode != OperatingMode.CHAT
         ]
+        self._session.selected_context_file = None
+        self._session.pending_file_question = None
+        self._session.pending_file_choices = []
+        self._session.active_source_view = None
         return original_count - len(self._session.messages)

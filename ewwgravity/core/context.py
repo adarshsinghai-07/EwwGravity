@@ -21,6 +21,8 @@ DEFAULT_OLLAMA_STREAM = True
 DEFAULT_OLLAMA_TEMPERATURE = 0.2
 DEFAULT_OLLAMA_CONNECT_TIMEOUT = 5.0
 DEFAULT_OLLAMA_READ_TIMEOUT = 120.0
+DEFAULT_OLLAMA_CONTEXT_LIMIT = 8192
+DEFAULT_OLLAMA_RESPONSE_RESERVE = 1500
 DEFAULT_CHAT_SYSTEM_PROMPT = (
     "You are EWW Gravity, a helpful AI coding assistant running locally in "
     "read-only Chat Mode. Answer questions clearly and concisely. You may "
@@ -71,6 +73,20 @@ class OllamaConfig(BaseModel):
     )
     connect_timeout: float = Field(default=DEFAULT_OLLAMA_CONNECT_TIMEOUT, gt=0.0)
     read_timeout: float = Field(default=DEFAULT_OLLAMA_READ_TIMEOUT, gt=0.0)
+    context_limit: int = Field(
+        default_factory=lambda: int(
+            _env_float("OLLAMA_CONTEXT_LIMIT", DEFAULT_OLLAMA_CONTEXT_LIMIT)
+        ),
+        ge=1024,
+    )
+    response_reserve: int = Field(
+        default_factory=lambda: int(
+            _env_float(
+                "OLLAMA_RESPONSE_RESERVE", DEFAULT_OLLAMA_RESPONSE_RESERVE
+            )
+        ),
+        ge=256,
+    )
 
     @field_validator("base_url")
     @classmethod

@@ -1,0 +1,492 @@
+"""Central ProjectContextEngine facade and application-controlled context tools."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ewwgravity.agents.explorer import collect_readonly_chat_context
+from ewwgravity.agents.explorer_models import ExplorerConfig
+from ewwgravity.context_engine.chunk_manager import ChunkManager
+from ewwgravity.context_engine.code_analyzer import CodeAnalyzer
+from ewwgravity.context_engine.context_manager import ContextManager
+from ewwgravity.context_engine.exceptions import ContextEngineError
+from ewwgravity.context_engine.file_inspector import (
+    inspect_file as inspect_file_metadata,
+)
+from ewwgravity.context_engine.file_reader import (
+    DEFAULT_PAGE_LINES,
+    format_paginated_source_message,
+    read_lines_range,
+)
+from ewwgravity.context_engine.file_resolver import FileResolver
+from ewwgravity.context_engine.intent_detector import IntentDetector
+from ewwgravity.context_engine.models import (
+    ChunkSummary,
+    ContextResponse,
+    ContextStatus,
+    DetectedIntent,
+    FileMetadata,
+    FileResolutionResult,
+    FileStructure,
+    IntentType,
+    PaginatedSourceView,
+    RetrievalResult,
+)
+from ewwgravity.context_engine.retrieval_engine import RetrievalEngine
+from ewwgravity.context_engine.token_estimator import TokenEstimator
+from ewwgravity.core.workspace import validate_workspace
+from ewwgravity.database.storage import WorkflowStorage
+
+if TYPE_CHECKING:
+    from ewwgravity.core.context import AppContext
+    from ewwgravity.core.ollama_client import OllamaClient
+
+ProgressCallback = Callable[[str], Awaitable[None]]
+
+
+class ProjectContextEngine:
+    """Reusable workspace-confined context retrieval and large-file engine."""
+
+    def __init__(
+        self,
+        *,
+        explorer_config: ExplorerConfig | None = None,
+        storage: WorkflowStorage | None = None,
+        enable_persistent_cache: bool = True,
+        large_file_line_threshold: int = 800,
+    ) -> None:
+        self.config = explorer_config or ExplorerConfig()
+        self.storage = storage
+        self.enable_persistent_cache = enable_persistent_cache
+        self.large_file_line_threshold = large_file_line_threshold
+
+        self.intent_detector = IntentDetector()
+        self.file_resolver = FileResolver(config=self.config)
+        self.code_analyzer = CodeAnalyzer(config=self.config)
+        self._metadata_cache: dict[tuple[Path, str], FileMetadata] = {}
+        self._chunk_summary_memory_cache: dict[
+            tuple[str, str, str, str], ChunkSummary
+        ] = {}
+
+    # ------------------------------------------------------------------
+    # Application-controlled tool surface (no arbitrary command execution)
+    # ------------------------------------------------------------------
+
+    def resolve_file(
+        self,
+        workspace_root: Path | str,
+        filename_or_path: str,
+        *,
+        previous_file: str | None = None,
+    ) -> FileResolutionResult:
+        """Resolve a filename or relative path strictly within workspace_root."""
+        return self.file_resolver.resolve(
+            workspace_root, filename_or_path, previous_file=previous_file
+        )
+
+    def inspect_file(
+        self, workspace_root: Path | str, relative_path: str
+    ) -> FileMetadata:
+        """Inspect file metadata and invalidate cached summaries if the file changed."""
+        root = Path(workspace_root).resolve()
+        meta = inspect_file_metadata(root, relative_path, config=self.config)
+        cache_key = (root, meta.relative_path)
+        prev = self._metadata_cache.get(cache_key)
+        if prev is not None and (
+            prev.content_hash != meta.content_hash
+            or prev.modified_timestamp != meta.modified_timestamp
+        ):
+            self.invalidate_file_cache(root, meta.relative_path)
+        self._metadata_cache[cache_key] = meta
+        return meta
+
+    def invalidate_file_cache(
+        self, workspace_root: Path | str, relative_path: str
+    ) -> None:
+        """Invalidate both in-memory and SQLite chunk caches for a modified file."""
+        stale_keys = [
+            key
+            for key in self._chunk_summary_memory_cache
+            if key[0] == relative_path
+        ]
+        for key in stale_keys:
+            self._chunk_summary_memory_cache.pop(key, None)
+
+        storage = self._get_storage_if_initialized(Path(workspace_root))
+        if storage is not None:
+            storage.invalidate_file_cache(relative_path)
+
+    def get_file_structure(
+        self, workspace_root: Path | str, relative_path: str
+    ) -> FileStructure:
+        """Analyze functions, classes, imports, and line boundaries of a file."""
+        return self.code_analyzer.analyze_file(workspace_root, relative_path)
+
+    def find_symbol(
+        self,
+        workspace_root: Path | str,
+        symbol_name: str,
+        *,
+        relative_path: str | None = None,
+    ) -> RetrievalResult:
+        """Find a named function, class, or method inside a file or workspace."""
+        intent = DetectedIntent(
+            intent=IntentType.EXPLAIN_SYMBOL,
+            raw_query=f"Find symbol {symbol_name}",
+            filename=Path(relative_path).name if relative_path else None,
+            relative_path=relative_path,
+            symbol_name=symbol_name,
+            search_terms=[symbol_name],
+        )
+        retrieval_engine = RetrievalEngine(
+            file_resolver=self.file_resolver,
+            code_analyzer=self.code_analyzer,
+            config=self.config,
+        )
+        if relative_path:
+            return retrieval_engine.retrieve_for_file(
+                workspace_root, relative_path, intent
+            )
+        return retrieval_engine.search_workspace(workspace_root, intent)
+
+    def retrieve_code_chunks(
+        self,
+        workspace_root: Path | str,
+        query: str,
+        *,
+        relative_path: str | None = None,
+        previous_file: str | None = None,
+    ) -> RetrievalResult:
+        """Retrieve ranked code chunks matching a query inside the workspace."""
+        intent = self.intent_detector.detect(query, previous_file=previous_file)
+        retrieval_engine = RetrievalEngine(
+            file_resolver=self.file_resolver,
+            code_analyzer=self.code_analyzer,
+            config=self.config,
+        )
+        if relative_path:
+            return retrieval_engine.retrieve_for_file(
+                workspace_root, relative_path, intent
+            )
+        return retrieval_engine.search_workspace(workspace_root, intent)
+
+    def read_file_range(
+        self,
+        workspace_root: Path | str,
+        relative_path: str,
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+        max_lines: int = DEFAULT_PAGE_LINES,
+    ) -> PaginatedSourceView:
+        """Read a bounded line range safely within workspace_root."""
+        return read_lines_range(
+            workspace_root,
+            relative_path,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            config=self.config,
+        )
+
+    # ------------------------------------------------------------------
+    # High-level orchestration for Chat Mode & Agent Mode
+    # ------------------------------------------------------------------
+
+    async def prepare_context(
+        self,
+        query: str,
+        *,
+        context: AppContext,
+        previous_file: str | None = None,
+        selected_file_override: str | None = None,
+        ollama_client: OllamaClient | None = None,
+        history_messages: list[dict[str, str]] | None = None,
+        system_base_text: str = "",
+        progress_callback: ProgressCallback | None = None,
+        allow_llm_intent_fallback: bool = False,
+    ) -> ContextResponse:
+        """Inspect user intent and build budgeted workspace context without modifying project files."""
+        progress_events: list[str] = []
+
+        async def emit(stage: str) -> None:
+            progress_events.append(stage)
+            if progress_callback is not None:
+                await progress_callback(stage)
+
+        workspace_info = validate_workspace(context.workspace_path)
+        if not workspace_info.is_valid:
+            return ContextResponse(
+                intent=DetectedIntent(
+                    intent=IntentType.GENERAL_QUESTION, raw_query=query.strip()
+                ),
+                status=ContextStatus.ERROR,
+                direct_reply=workspace_info.status_message,
+                progress_events=progress_events,
+                requires_llm=False,
+            )
+
+        workspace_root = workspace_info.root
+        estimator = TokenEstimator.from_ollama_config(context.ollama)
+        ctx_mgr = ContextManager(
+            estimator, large_file_line_threshold=self.large_file_line_threshold
+        )
+        chunk_mgr = ChunkManager(token_estimator=estimator, config=self.config)
+        retrieval_engine = RetrievalEngine(
+            file_resolver=self.file_resolver,
+            code_analyzer=self.code_analyzer,
+            chunk_manager=chunk_mgr,
+            config=self.config,
+        )
+
+        intent = await self.intent_detector.detect_async(
+            query,
+            previous_file=previous_file,
+            ollama_client=ollama_client,
+            allow_llm_fallback=allow_llm_intent_fallback,
+        )
+        if selected_file_override and intent.intent == IntentType.GENERAL_QUESTION:
+            intent = intent.model_copy(
+                update={
+                    "intent": IntentType.EXPLAIN_FILE,
+                    "relative_path": selected_file_override,
+                    "filename": Path(selected_file_override).name,
+                }
+            )
+
+        if intent.intent == IntentType.GENERAL_QUESTION:
+            return ContextResponse(
+                intent=intent,
+                status=ContextStatus.COMPLETED,
+                progress_events=progress_events,
+                requires_llm=True,
+            )
+
+        # Resolve target file when request names or selects one.
+        resolved_rel: str | None = None
+        resolution: FileResolutionResult | None = None
+        target_ref = selected_file_override or intent.relative_path or intent.filename
+        if target_ref:
+            await emit(ContextStatus.RESOLVING_FILE.value)
+            resolution = await asyncio.to_thread(
+                self.resolve_file,
+                workspace_root,
+                target_ref,
+                previous_file=previous_file,
+            )
+            if resolution.status == "ambiguous":
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.NEEDS_DISAMBIGUATION,
+                    resolution=resolution,
+                    direct_reply=resolution.message,
+                    progress_events=progress_events,
+                    requires_llm=False,
+                )
+            if resolution.status in {"not_found", "blocked"}:
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.ERROR,
+                    resolution=resolution,
+                    direct_reply=resolution.message,
+                    progress_events=progress_events,
+                    requires_llm=False,
+                )
+            resolved_rel = resolution.resolved_path
+
+        # Paginated raw complete source display (never regenerated via LLM).
+        if intent.intent == IntentType.SHOW_COMPLETE_FILE and resolved_rel is not None:
+            try:
+                view = await asyncio.to_thread(
+                    self.read_file_range,
+                    workspace_root,
+                    resolved_rel,
+                    start_line=intent.line_start or 1,
+                    end_line=intent.line_end,
+                    max_lines=DEFAULT_PAGE_LINES,
+                )
+                meta = await asyncio.to_thread(
+                    self.inspect_file, workspace_root, resolved_rel
+                )
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.COMPLETED,
+                    resolution=resolution,
+                    metadata=meta,
+                    source_view=view,
+                    direct_reply=format_paginated_source_message(view),
+                    progress_events=progress_events,
+                    requires_llm=False,
+                )
+            except ContextEngineError as exc:
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.ERROR,
+                    resolution=resolution,
+                    direct_reply=str(exc),
+                    progress_events=progress_events,
+                    requires_llm=False,
+                )
+
+        budget = ctx_mgr.compute_budget(
+            system_base_text=system_base_text,
+            history_messages=history_messages or [],
+            user_query=intent.raw_query,
+        )
+
+        metadata: FileMetadata | None = None
+        structure: FileStructure | None = None
+        retrieval: RetrievalResult | None = None
+        chunk_summaries: list[ChunkSummary] = []
+        used_multi_pass = False
+        project_overview: str | None = None
+
+        if resolved_rel is not None:
+            try:
+                await emit(ContextStatus.ANALYZING_STRUCTURE.value)
+                metadata = await asyncio.to_thread(
+                    self.inspect_file, workspace_root, resolved_rel
+                )
+                if metadata.is_binary:
+                    return ContextResponse(
+                        intent=intent,
+                        status=ContextStatus.ERROR,
+                        resolution=resolution,
+                        metadata=metadata,
+                        direct_reply=(
+                            f"File './{resolved_rel}' is detected as binary "
+                            f"({metadata.size_bytes} bytes) and cannot be inspected as source code."
+                        ),
+                        progress_events=progress_events,
+                        requires_llm=False,
+                    )
+
+                structure = await asyncio.to_thread(
+                    self.get_file_structure, workspace_root, resolved_rel
+                )
+                file_chunks = await asyncio.to_thread(
+                    chunk_mgr.chunk_file, workspace_root, resolved_rel, structure
+                )
+
+                await emit(ContextStatus.RETRIEVING_CHUNKS.value)
+                retrieval = retrieval_engine.retrieve_for_file(
+                    workspace_root,
+                    resolved_rel,
+                    intent,
+                    structure=structure,
+                    chunks=file_chunks,
+                )
+
+                if (
+                    intent.intent == IntentType.EXPLAIN_SYMBOL
+                    and retrieval.missing_symbol
+                    and not retrieval.direct_matches
+                    and not retrieval.related_chunks
+                ):
+                    syms = ", ".join(retrieval.available_symbols[:20]) or "none detected"
+                    return ContextResponse(
+                        intent=intent,
+                        status=ContextStatus.COMPLETED,
+                        resolution=resolution,
+                        metadata=metadata,
+                        structure=structure,
+                        retrieval=retrieval,
+                        direct_reply=(
+                            f"Symbol `{retrieval.missing_symbol}` was not found in `./{resolved_rel}`.\n"
+                            f"Detected symbols in `./{resolved_rel}`: {syms}."
+                        ),
+                        progress_events=progress_events,
+                        requires_llm=False,
+                    )
+
+                if ctx_mgr.should_use_multi_pass(
+                    intent, metadata, file_chunks, budget.available_context_tokens
+                ):
+                    used_multi_pass = True
+                    await emit(ContextStatus.SUMMARIZING_CHUNKS.value)
+                    storage = self._get_or_create_storage(workspace_root)
+                    chunk_summaries = await ctx_mgr.summarize_chunks_multi_pass(
+                        file_chunks,
+                        file_hash=metadata.content_hash,
+                        ollama_client=ollama_client,
+                        storage=storage,
+                        memory_cache=self._chunk_summary_memory_cache,
+                        progress_callback=emit,
+                    )
+            except ContextEngineError as exc:
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.ERROR,
+                    resolution=resolution,
+                    direct_reply=str(exc),
+                    progress_events=progress_events,
+                    requires_llm=False,
+                )
+        else:
+            # Cross-project search or full project architecture summary
+            if intent.intent == IntentType.SUMMARIZE_PROJECT:
+                await emit(ContextStatus.ANALYZING_STRUCTURE.value)
+                project_overview = await asyncio.to_thread(
+                    collect_readonly_chat_context, workspace_root, max_source_chars=3600
+                )
+
+            await emit(ContextStatus.RETRIEVING_CHUNKS.value)
+            retrieval = await asyncio.to_thread(
+                retrieval_engine.search_workspace, workspace_root, intent
+            )
+
+        await emit(ContextStatus.SYNTHESIZING_ANSWER.value)
+        context_block, used_tokens = ctx_mgr.assemble_context_block(
+            workspace_root=workspace_root,
+            intent=intent,
+            available_tokens=budget.available_context_tokens,
+            metadata=metadata,
+            structure=structure,
+            retrieval=retrieval,
+            chunk_summaries=chunk_summaries,
+            project_overview=project_overview,
+        )
+        final_budget = budget.model_copy(update={"used_context_tokens": used_tokens})
+
+        return ContextResponse(
+            intent=intent,
+            status=ContextStatus.COMPLETED,
+            resolution=resolution,
+            metadata=metadata,
+            structure=structure,
+            retrieval=retrieval,
+            chunk_summaries=chunk_summaries,
+            system_context_block=context_block,
+            progress_events=progress_events,
+            token_budget=final_budget,
+            requires_llm=True,
+            used_multi_pass=used_multi_pass,
+        )
+
+    def _get_or_create_storage(self, workspace_root: Path) -> WorkflowStorage | None:
+        if self.storage is not None:
+            return self.storage
+        if not self.enable_persistent_cache:
+            return None
+        try:
+            self.storage = WorkflowStorage(workspace_root)
+            return self.storage
+        except OSError:
+            return None
+
+    def _get_storage_if_initialized(
+        self, workspace_root: Path
+    ) -> WorkflowStorage | None:
+        if self.storage is not None:
+            return self.storage
+        db_file = workspace_root / ".ewwgravity" / "history.db"
+        if db_file.exists():
+            try:
+                self.storage = WorkflowStorage(workspace_root)
+                return self.storage
+            except OSError:
+                return None
+        return None

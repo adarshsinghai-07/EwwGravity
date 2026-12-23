@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from ewwgravity.agents.models import ManagedTask
     from ewwgravity.agents.planner_models import ImplementationPlan
 
-APPROVAL_PHRASE = "start the code"
+APPROVAL_PHRASE = "start"
 
 
 def compute_content_hash(content: str) -> str:

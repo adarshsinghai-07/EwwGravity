@@ -26,6 +26,16 @@ CREATE TABLE IF NOT EXISTS workflow_tasks (
     payload_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS context_chunk_cache (
+    workspace_root TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    chunk_id TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    chunk_hash TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_root, file_path, chunk_id)
+);
 """
 
 
@@ -60,7 +70,7 @@ class WorkflowStorage:
         """Create parent directory lazily and open SQLite connection."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
-        conn.execute(_SCHEMA_SQL)
+        conn.executescript(_SCHEMA_SQL)
         return conn
 
     def _is_task_finished(self, task: ManagedTask) -> bool:
@@ -203,3 +213,89 @@ class WorkflowStorage:
             )
             for r in rows
         ]
+
+    def get_cached_chunk_summary(
+        self,
+        file_path: str,
+        chunk_id: str,
+        file_hash: str,
+        chunk_hash: str,
+    ) -> dict[str, object] | None:
+        """Return a cached chunk summary only when file and chunk hashes match."""
+        if not self.db_path.is_file():
+            return None
+
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(_SCHEMA_SQL)
+            row = conn.execute(
+                """
+                SELECT summary_json, file_hash, chunk_hash
+                FROM context_chunk_cache
+                WHERE workspace_root = ? AND file_path = ? AND chunk_id = ?
+                """,
+                (str(self.workspace_root), file_path, chunk_id),
+            ).fetchone()
+
+        if row is None or row[1] != file_hash or row[2] != chunk_hash:
+            return None
+        try:
+            loaded = json.loads(row[0])
+            return loaded if isinstance(loaded, dict) else None
+        except ValueError:
+            return None
+
+    def save_cached_chunk_summary(
+        self,
+        file_path: str,
+        chunk_id: str,
+        file_hash: str,
+        chunk_hash: str,
+        summary_data: dict[str, object],
+    ) -> None:
+        """Persist a chunk summary keyed by file and chunk hashes."""
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_chunk_cache (
+                    workspace_root,
+                    file_path,
+                    chunk_id,
+                    file_hash,
+                    chunk_hash,
+                    summary_json,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workspace_root, file_path, chunk_id) DO UPDATE SET
+                    file_hash = excluded.file_hash,
+                    chunk_hash = excluded.chunk_hash,
+                    summary_json = excluded.summary_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(self.workspace_root),
+                    file_path,
+                    chunk_id,
+                    file_hash,
+                    chunk_hash,
+                    json.dumps(summary_data),
+                    now_iso,
+                ),
+            )
+            conn.commit()
+
+    def invalidate_file_cache(self, file_path: str) -> int:
+        """Delete stale cached chunk summaries for a modified or deleted file."""
+        if not self.db_path.is_file():
+            return 0
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(_SCHEMA_SQL)
+            cur = conn.execute(
+                """
+                DELETE FROM context_chunk_cache
+                WHERE workspace_root = ? AND file_path = ?
+                """,
+                (str(self.workspace_root), file_path),
+            )
+            conn.commit()
+            return cur.rowcount

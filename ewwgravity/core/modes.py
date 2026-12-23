@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from ewwgravity.context_engine import (
+    ContextResponse,
+    ContextStatus,
+    ProjectContextEngine,
+    format_paginated_source_message,
+)
 from ewwgravity.core.commands import (
     CommandName,
     format_help_text,
@@ -62,9 +68,11 @@ class ChatModeHandler:
 
     read_only: bool = True
 
-    def __init__(self) -> None:
-        """Initialize ChatModeHandler with a per-workspace context cache."""
+    def __init__(self, context_engine: ProjectContextEngine | None = None) -> None:
+        """Initialize ChatModeHandler with workspace and project context caches."""
         self._cached_workspace_context: tuple[Path, str] | None = None
+        self.context_engine = context_engine or ProjectContextEngine()
+        self.last_context_response: ContextResponse | None = None
 
     async def _get_workspace_context(self, context: AppContext) -> str:
         """Return cached read-only summary of the active workspace."""
@@ -128,8 +136,71 @@ class ChatModeHandler:
         context: AppContext,
         session: SessionManager,
         client: OllamaClient,
+        *,
+        selected_file_override: str | None = None,
+        on_context_progress: Callable[[str], Awaitable[None]] | None = None,
     ) -> AsyncIterator[str]:
-        """Verify Ollama & model availability and stream a read-only chat reply."""
+        """Resolve project context and stream a strictly read-only reply."""
+        history_dicts = [
+            {
+                "role": "assistant"
+                if entry.role == MessageRole.ASSISTANT
+                else "user",
+                "content": entry.content,
+            }
+            for entry in session.get_chat_context_messages()
+        ]
+        ctx_response = await self.context_engine.prepare_context(
+            message,
+            context=context,
+            previous_file=session.selected_context_file,
+            selected_file_override=selected_file_override,
+            ollama_client=client,
+            history_messages=history_dicts,
+            system_base_text=DEFAULT_CHAT_SYSTEM_PROMPT,
+            progress_callback=on_context_progress,
+        )
+        self.last_context_response = ctx_response
+
+        if (
+            ctx_response.resolution is not None
+            and ctx_response.resolution.status == "resolved"
+            and ctx_response.resolution.resolved_path
+        ):
+            session.set_selected_context_file(ctx_response.resolution.resolved_path)
+
+        if (
+            ctx_response.status == ContextStatus.NEEDS_DISAMBIGUATION
+            and ctx_response.resolution is not None
+        ):
+            choices = [
+                match.relative_path for match in ctx_response.resolution.matches
+            ]
+            session.set_pending_file_disambiguation(message, choices)
+            reply = ctx_response.direct_reply or ""
+            session.add_message(MessageRole.USER, message, OperatingMode.CHAT)
+            session.add_message(MessageRole.ASSISTANT, reply, OperatingMode.CHAT)
+            yield reply
+            return
+
+        if not ctx_response.requires_llm and ctx_response.direct_reply is not None:
+            if ctx_response.source_view is not None:
+                if ctx_response.source_view.has_more:
+                    session.set_active_source_view(
+                        relative_path=ctx_response.source_view.relative_path,
+                        next_start_line=ctx_response.source_view.end_line + 1,
+                        page_size=ctx_response.source_view.page_size,
+                        total_lines=ctx_response.source_view.total_lines,
+                    )
+                else:
+                    session.clear_active_source_view()
+            session.add_message(MessageRole.USER, message, OperatingMode.CHAT)
+            session.add_message(
+                MessageRole.ASSISTANT, ctx_response.direct_reply, OperatingMode.CHAT
+            )
+            yield ctx_response.direct_reply
+            return
+
         health = await client.check_health()
         if not health.is_available:
             if health.status == OllamaStatusState.CONNECTION_ERROR:
@@ -138,8 +209,14 @@ class ChatModeHandler:
         if not health.model_installed:
             raise OllamaModelNotFoundError(health.detail)
 
-        workspace_summary = await self._get_workspace_context(context)
-        system_prompt = f"{DEFAULT_CHAT_SYSTEM_PROMPT}\n\n{workspace_summary}"
+        if ctx_response.system_context_block:
+            system_prompt = (
+                f"{DEFAULT_CHAT_SYSTEM_PROMPT}\n\n{ctx_response.system_context_block}"
+            )
+        else:
+            workspace_summary = await self._get_workspace_context(context)
+            system_prompt = f"{DEFAULT_CHAT_SYSTEM_PROMPT}\n\n{workspace_summary}"
+
         session.add_message(MessageRole.USER, message, OperatingMode.CHAT)
         ollama_messages = self.build_ollama_messages(
             session, system_prompt=system_prompt
@@ -350,8 +427,67 @@ class ModeManager:
         self.agent_handler = agent_handler or AgentModeHandler()
         self.storage = storage
         self.last_ollama_status: str | None = None
+        self.context_engine = self.chat_handler.context_engine
         self._approved_task_pending_execution: ManagedTask | None = None
         self._pending_cleanup_task: ManagedTask | None = None
+
+    def try_resolve_pending_disambiguation(
+        self, raw_text: str
+    ) -> tuple[str, str] | None:
+        """Resolve an ambiguous file selection by number or relative path."""
+        choices = self.session.session.pending_file_choices
+        question = self.session.session.pending_file_question
+        if not choices or not question:
+            return None
+
+        stripped = raw_text.strip().lstrip("./").replace("\\", "/")
+        chosen: str | None = None
+        if stripped.isdigit():
+            idx = int(stripped) - 1
+            if 0 <= idx < len(choices):
+                chosen = choices[idx]
+        else:
+            for item in choices:
+                if item.lower() == stripped.lower():
+                    chosen = item
+                    break
+
+        if chosen is None:
+            return None
+
+        self.session.clear_pending_file_disambiguation()
+        self.session.set_selected_context_file(chosen)
+        return question, chosen
+
+    def try_next_source_section(self, raw_text: str) -> str | None:
+        """Return the next paginated file section when requested by user."""
+        view_state = self.session.session.active_source_view
+        if not view_state:
+            return None
+        stripped = raw_text.strip().lower()
+        if stripped not in {"next", "next section", "next page", "more"}:
+            return None
+
+        view = self.context_engine.read_file_range(
+            self.context.workspace_path,
+            str(view_state["relative_path"]),
+            start_line=int(view_state["next_start_line"]),
+            max_lines=int(view_state["page_size"]),
+        )
+        if view.has_more:
+            self.session.set_active_source_view(
+                relative_path=view.relative_path,
+                next_start_line=view.end_line + 1,
+                page_size=view.page_size,
+                total_lines=view.total_lines,
+            )
+        else:
+            self.session.clear_active_source_view()
+
+        formatted = format_paginated_source_message(view)
+        self.session.add_message(MessageRole.USER, raw_text.strip(), self.context.mode)
+        self.session.add_message(MessageRole.ASSISTANT, formatted, self.context.mode)
+        return formatted
 
     def consume_approved_task_for_execution(self) -> ManagedTask | None:
         """Return and clear a task just approved for Phase 9 implementation."""

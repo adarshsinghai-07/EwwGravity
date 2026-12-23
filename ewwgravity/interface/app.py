@@ -8,7 +8,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Static
+from textual.widgets import Button, OptionList, Static
+from textual.widgets.option_list import Option
 
 from ewwgravity import __version__
 from ewwgravity.agents.debugger import (
@@ -36,6 +37,7 @@ from ewwgravity.agents.manager import (
 from ewwgravity.agents.models import ManagedTask
 from ewwgravity.agents.planner import PlannerAgent, PlannerError
 from ewwgravity.agents.testing import TestingAgent, format_testing_report
+from ewwgravity.context_engine import ContextStatus
 from ewwgravity.core.context import AppContext, create_app_context
 from ewwgravity.core.modes import ModeManager
 from ewwgravity.core.ollama_client import (
@@ -174,6 +176,19 @@ class EWWGravityApp(App[None]):
     .error-note {
         color: #ff7b72;
     }
+
+    .disambiguation-list {
+        height: auto;
+        max-height: 10;
+        margin-top: 1;
+        background: #1b1f27;
+        border: round #ff7a59;
+    }
+
+    .next-section-btn {
+        margin-top: 1;
+        width: auto;
+    }
     """
 
     def __init__(
@@ -289,6 +304,24 @@ class EWWGravityApp(App[None]):
         if not prompt_text:
             return
 
+        disambiguation = self.mode_manager.try_resolve_pending_disambiguation(
+            prompt_text
+        )
+        if disambiguation is not None:
+            orig_question, chosen_path = disambiguation
+            await self._start_chat_stream(
+                f"{prompt_text} (./{chosen_path})",
+                orig_question,
+                None,
+                selected_file_override=chosen_path,
+            )
+            return
+
+        next_page = self.mode_manager.try_next_source_section(prompt_text)
+        if next_page is not None:
+            await self._mount_paginated_source_entry(prompt_text, next_page)
+            return
+
         chat_message, switch_response = self.mode_manager.extract_chat_stream_request(
             prompt_text
         )
@@ -352,6 +385,8 @@ class EWWGravityApp(App[None]):
         raw_prompt: str,
         chat_message: str,
         switch_response: object | None,
+        *,
+        selected_file_override: str | None = None,
     ) -> None:
         """Mount conversation entry placeholders and stream Ollama reply in worker."""
         conversation_log = self.query_one("#conversation-log", Vertical)
@@ -382,7 +417,13 @@ class EWWGravityApp(App[None]):
         main_scroll.scroll_end(animate=False)
 
         self.run_worker(
-            self._stream_chat_worker(chat_message, indicator, response_widget),
+            self._stream_chat_worker(
+                chat_message,
+                entry,
+                indicator,
+                response_widget,
+                selected_file_override=selected_file_override,
+            ),
             exclusive=True,
             group="chat-stream",
         )
@@ -390,13 +431,19 @@ class EWWGravityApp(App[None]):
     async def _stream_chat_worker(
         self,
         chat_message: str,
+        entry: Vertical,
         indicator: Static,
         response_widget: Static,
+        *,
+        selected_file_override: str | None = None,
     ) -> None:
         """Stream tokens from local Ollama into the Textual conversation area."""
         header = self.query_one("#header-panel", HeaderPanel)
         main_scroll = self.query_one("#main-scroll", VerticalScroll)
         accumulated: list[str] = []
+
+        async def on_context_progress(stage: str) -> None:
+            indicator.update(f"Context Engine: {stage}")
 
         try:
             async for chunk in self.mode_manager.chat_handler.stream_response(
@@ -404,6 +451,8 @@ class EWWGravityApp(App[None]):
                 self.context,
                 self.session,
                 self.ollama_client,
+                selected_file_override=selected_file_override,
+                on_context_progress=on_context_progress,
             ):
                 accumulated.append(chunk)
                 response_widget.update("".join(accumulated))
@@ -417,10 +466,90 @@ class EWWGravityApp(App[None]):
         else:
             self.mode_manager.last_ollama_status = OllamaStatusState.COMPLETED.value
             header.set_ollama_status(OllamaStatusState.COMPLETED)
+
+            ctx_resp = self.mode_manager.chat_handler.last_context_response
+            if (
+                ctx_resp is not None
+                and ctx_resp.status == ContextStatus.NEEDS_DISAMBIGUATION
+                and ctx_resp.resolution is not None
+                and ctx_resp.resolution.matches
+            ):
+                options = [
+                    Option(f"{idx}. ./{m.relative_path}", id=m.relative_path)
+                    for idx, m in enumerate(ctx_resp.resolution.matches, start=1)
+                ]
+                await entry.mount(
+                    OptionList(*options, classes="disambiguation-list")
+                )
+            elif (
+                ctx_resp is not None
+                and ctx_resp.source_view is not None
+                and ctx_resp.source_view.has_more
+            ):
+                await entry.mount(
+                    Button(
+                        "Next Section",
+                        variant="primary",
+                        classes="next-section-btn",
+                    )
+                )
         finally:
             if indicator.is_mounted:
                 await indicator.remove()
             main_scroll.scroll_end(animate=False)
+
+    async def _mount_paginated_source_entry(
+        self, prompt_label: str, formatted_source: str
+    ) -> None:
+        """Mount the next paginated complete-source block in the conversation."""
+        conversation_log = self.query_one("#conversation-log", Vertical)
+        for placeholder in conversation_log.query("#conversation-empty"):
+            placeholder.remove()
+
+        entry = Vertical(
+            Static(f"> {prompt_label}", classes="user-prompt"),
+            Static(formatted_source, classes="assistant-response"),
+            classes="conversation-entry",
+        )
+        await conversation_log.mount(entry)
+        if self.session.session.active_source_view is not None:
+            await entry.mount(
+                Button(
+                    "Next Section",
+                    variant="primary",
+                    classes="next-section-btn",
+                )
+            )
+        main_scroll = self.query_one("#main-scroll", VerticalScroll)
+        main_scroll.scroll_end(animate=False)
+
+    async def on_option_list_option_selected(
+        self, event: OptionList.OptionSelected
+    ) -> None:
+        """Handle interactive ambiguous-file selection in the TUI."""
+        chosen_id = event.option_id
+        if not chosen_id:
+            return
+        resolved = self.mode_manager.try_resolve_pending_disambiguation(chosen_id)
+        if resolved is None:
+            return
+        event.option_list.disabled = True
+        orig_question, chosen_path = resolved
+        await self._start_chat_stream(
+            f"Selected ./{chosen_path}",
+            orig_question,
+            None,
+            selected_file_override=chosen_path,
+        )
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Advance paginated source views when clicking Next Section."""
+        if not event.button.has_class("next-section-btn"):
+            return
+        event.button.disabled = True
+        next_page = self.mode_manager.try_next_source_section("next section")
+        if next_page is not None:
+            await self._mount_paginated_source_entry("Next Section", next_page)
 
     async def _start_agent_analysis(
         self,

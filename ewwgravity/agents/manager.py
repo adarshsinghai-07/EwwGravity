@@ -72,6 +72,7 @@ from ewwgravity.core.ollama_client import (
 from ewwgravity.core.workspace import PathTraversalError, resolve_workspace_path
 
 if TYPE_CHECKING:
+    from ewwgravity.context_engine import ContextResponse
     from ewwgravity.core.context import AppContext
     from ewwgravity.database.storage import WorkflowStorage
 
@@ -622,6 +623,27 @@ class ManagerAgent:
             TaskCategory.REFACTORING,
             TaskCategory.MODIFICATION,
         }
+
+    async def gather_task_context(
+        self,
+        instruction: str,
+        context: AppContext,
+        *,
+        selected_file: str | None = None,
+        client: OllamaClient | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> ContextResponse:
+        """Retrieve targeted read-only code context for Agent Mode workflows."""
+        from ewwgravity.context_engine import ProjectContextEngine
+
+        engine = ProjectContextEngine(enable_persistent_cache=False)
+        return await engine.prepare_context(
+            instruction,
+            context=context,
+            selected_file_override=selected_file,
+            ollama_client=client,
+            progress_callback=on_progress,
+        )
 
     async def dispatch_explorer(
         self,
