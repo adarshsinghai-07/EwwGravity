@@ -227,3 +227,7 @@ class ContextResponse(BaseModel):
     token_budget: TokenBudget | None = None
     requires_llm: bool = True
     used_multi_pass: bool = False
+    intent_strategy: str | None = None
+    tool_action: str | None = None
+    intent_latency_ms: float | None = None
+    intent_warning: str | None = None

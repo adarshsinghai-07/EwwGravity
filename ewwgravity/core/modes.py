@@ -159,6 +159,7 @@ class ChatModeHandler:
             history_messages=history_dicts,
             system_base_text=DEFAULT_CHAT_SYSTEM_PROMPT,
             progress_callback=on_context_progress,
+            allow_llm_intent_fallback=True,
         )
         self.last_context_response = ctx_response
 

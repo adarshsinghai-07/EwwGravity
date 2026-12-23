@@ -22,12 +22,18 @@ from ewwgravity.context_engine.file_reader import (
     read_lines_range,
 )
 from ewwgravity.context_engine.file_resolver import FileResolver
-from ewwgravity.context_engine.intent_detector import IntentDetector
+from ewwgravity.context_engine.intent import (
+    IntentConfig,
+    IntentDetector,
+    RoutingDecision,
+    ToolAction,
+)
 from ewwgravity.context_engine.models import (
     ChunkSummary,
     ContextResponse,
     ContextStatus,
     DetectedIntent,
+    FileMatch,
     FileMetadata,
     FileResolutionResult,
     FileStructure,
@@ -57,15 +63,17 @@ class ProjectContextEngine:
         storage: WorkflowStorage | None = None,
         enable_persistent_cache: bool = True,
         large_file_line_threshold: int = 800,
+        intent_config: IntentConfig | None = None,
     ) -> None:
         self.config = explorer_config or ExplorerConfig()
         self.storage = storage
         self.enable_persistent_cache = enable_persistent_cache
         self.large_file_line_threshold = large_file_line_threshold
 
-        self.intent_detector = IntentDetector()
+        self.intent_detector = IntentDetector(config=intent_config)
         self.file_resolver = FileResolver(config=self.config)
         self.code_analyzer = CodeAnalyzer(config=self.config)
+        self.last_routing_decision: RoutingDecision | None = None
         self._metadata_cache: dict[tuple[Path, str], FileMetadata] = {}
         self._chunk_summary_memory_cache: dict[
             tuple[str, str, str, str], ChunkSummary
@@ -196,6 +204,29 @@ class ProjectContextEngine:
     # High-level orchestration for Chat Mode & Agent Mode
     # ------------------------------------------------------------------
 
+    async def classify_intent(
+        self,
+        query: str,
+        *,
+        context: AppContext,
+        previous_file: str | None = None,
+        ollama_client: OllamaClient | None = None,
+        allow_llm_fallback: bool = True,
+        conversation_context: str | None = None,
+    ) -> RoutingDecision:
+        """Classify user intent using the hybrid deterministic + Ollama router."""
+        decision = await self.intent_detector.detect_hybrid(
+            query,
+            previous_file=previous_file,
+            mode=context.mode.value,
+            workspace_root=str(context.workspace_path.resolve()),
+            ollama_client=ollama_client,
+            allow_llm_fallback=allow_llm_fallback,
+            conversation_context=conversation_context,
+        )
+        self.last_routing_decision = decision
+        return decision
+
     async def prepare_context(
         self,
         query: str,
@@ -208,6 +239,7 @@ class ProjectContextEngine:
         system_base_text: str = "",
         progress_callback: ProgressCallback | None = None,
         allow_llm_intent_fallback: bool = False,
+        preclassified_decision: RoutingDecision | None = None,
     ) -> ContextResponse:
         """Inspect user intent and build budgeted workspace context without modifying project files."""
         progress_events: list[str] = []
@@ -242,12 +274,19 @@ class ProjectContextEngine:
             config=self.config,
         )
 
-        intent = await self.intent_detector.detect_async(
+        conv_hint = (
+            history_messages[-1].get("content") if history_messages else None
+        )
+        decision = preclassified_decision or await self.classify_intent(
             query,
+            context=context,
             previous_file=previous_file,
             ollama_client=ollama_client,
             allow_llm_fallback=allow_llm_intent_fallback,
+            conversation_context=conv_hint,
         )
+        intent = decision.intent
+
         if selected_file_override and intent.intent == IntentType.GENERAL_QUESTION:
             intent = intent.model_copy(
                 update={
@@ -256,13 +295,37 @@ class ProjectContextEngine:
                     "filename": Path(selected_file_override).name,
                 }
             )
+            decision = decision.model_copy(
+                update={
+                    "intent": intent,
+                    "tool_action": ToolAction.EXPLAIN_FILE_CONTEXT,
+                    "needs_clarification": False,
+                }
+            )
 
-        if intent.intent == IntentType.GENERAL_QUESTION:
+        if decision.needs_clarification and decision.clarification_message:
+            return ContextResponse(
+                intent=intent,
+                status=ContextStatus.COMPLETED,
+                direct_reply=decision.clarification_message,
+                progress_events=progress_events,
+                requires_llm=False,
+                intent_strategy=decision.strategy,
+                tool_action=decision.tool_action.value,
+                intent_latency_ms=decision.latency_ms,
+                intent_warning=decision.warning,
+            )
+
+        if decision.tool_action == ToolAction.NORMAL_CHAT:
             return ContextResponse(
                 intent=intent,
                 status=ContextStatus.COMPLETED,
                 progress_events=progress_events,
                 requires_llm=True,
+                intent_strategy=decision.strategy,
+                tool_action=decision.tool_action.value,
+                intent_latency_ms=decision.latency_ms,
+                intent_warning=decision.warning,
             )
 
         # Resolve target file when request names or selects one.
@@ -285,6 +348,9 @@ class ProjectContextEngine:
                     direct_reply=resolution.message,
                     progress_events=progress_events,
                     requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
                 )
             if resolution.status in {"not_found", "blocked"}:
                 return ContextResponse(
@@ -294,11 +360,91 @@ class ProjectContextEngine:
                     direct_reply=resolution.message,
                     progress_events=progress_events,
                     requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
                 )
             resolved_rel = resolution.resolved_path
 
+        # Resolve conceptual SHOW_COMPLETE_FILE ("complete code of the DB connection file")
+        if (
+            decision.tool_action == ToolAction.READ_COMPLETE_SOURCE
+            and resolved_rel is None
+        ):
+            await emit(ContextStatus.RETRIEVING_CHUNKS.value)
+            conceptual_search = await asyncio.to_thread(
+                retrieval_engine.search_workspace, workspace_root, intent
+            )
+            candidate_files = list(
+                dict.fromkeys(
+                    rc.chunk.relative_path
+                    for rc in (
+                        conceptual_search.direct_matches
+                        + conceptual_search.related_chunks
+                    )
+                )
+            )
+            if len(candidate_files) == 1:
+                resolved_rel = candidate_files[0]
+                resolution = FileResolutionResult(
+                    status="resolved",
+                    resolved_path=resolved_rel,
+                    matches=[
+                        FileMatch(
+                            relative_path=resolved_rel,
+                            absolute_path=str((workspace_root / resolved_rel).resolve()),
+                            score=0.9,
+                            reason="conceptual_retrieval_match",
+                        )
+                    ],
+                )
+            elif len(candidate_files) > 1:
+                ambiguous_res = FileResolutionResult(
+                    status="ambiguous",
+                    matches=[
+                        FileMatch(
+                            relative_path=rel,
+                            absolute_path=str((workspace_root / rel).resolve()),
+                            score=0.8,
+                            reason="conceptual_retrieval_candidate",
+                        )
+                        for rel in candidate_files[:6]
+                    ],
+                    message=self.file_resolver.format_ambiguous_message(
+                        candidate_files[:6]
+                    ),
+                )
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.NEEDS_DISAMBIGUATION,
+                    resolution=ambiguous_res,
+                    direct_reply=ambiguous_res.message,
+                    progress_events=progress_events,
+                    requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
+                )
+            else:
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.ERROR,
+                    direct_reply=(
+                        "I could not identify a specific file matching that description in the active workspace. "
+                        "Please provide a filename or relative path."
+                    ),
+                    progress_events=progress_events,
+                    requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
+                )
+
         # Paginated raw complete source display (never regenerated via LLM).
-        if intent.intent == IntentType.SHOW_COMPLETE_FILE and resolved_rel is not None:
+        if (
+            decision.tool_action == ToolAction.READ_COMPLETE_SOURCE
+            and resolved_rel is not None
+        ):
             try:
                 view = await asyncio.to_thread(
                     self.read_file_range,
@@ -320,6 +466,9 @@ class ProjectContextEngine:
                     direct_reply=format_paginated_source_message(view),
                     progress_events=progress_events,
                     requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
                 )
             except ContextEngineError as exc:
                 return ContextResponse(
@@ -329,6 +478,9 @@ class ProjectContextEngine:
                     direct_reply=str(exc),
                     progress_events=progress_events,
                     requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
                 )
 
         budget = ctx_mgr.compute_budget(
@@ -464,6 +616,10 @@ class ProjectContextEngine:
             token_budget=final_budget,
             requires_llm=True,
             used_multi_pass=used_multi_pass,
+            intent_strategy=decision.strategy,
+            tool_action=decision.tool_action.value,
+            intent_latency_ms=decision.latency_ms,
+            intent_warning=decision.warning,
         )
 
     def _get_or_create_storage(self, workspace_root: Path) -> WorkflowStorage | None:

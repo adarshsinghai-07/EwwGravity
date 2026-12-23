@@ -59,6 +59,7 @@ class OllamaChatRequest(BaseModel):
     messages: list[OllamaMessage]
     stream: bool = True
     options: dict[str, Any] = Field(default_factory=dict)
+    format: str | dict[str, Any] | None = None
 
 
 class OllamaHealthResult(BaseModel):
@@ -121,6 +122,7 @@ class OllamaClient:
         messages: list[OllamaMessage],
         *,
         stream: bool | None = None,
+        response_format: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Validate and serialize a request payload for Ollama /api/chat."""
         use_stream = self.config.stream if stream is None else stream
@@ -129,8 +131,9 @@ class OllamaClient:
             messages=messages,
             stream=use_stream,
             options={"temperature": self.config.temperature},
+            format=response_format,
         )
-        return request.model_dump()
+        return request.model_dump(exclude_none=True)
 
     async def list_models(self) -> list[str]:
         """Fetch installed model names from Ollama's /api/tags endpoint."""
@@ -227,9 +230,16 @@ class OllamaClient:
             available_models=models,
         )
 
-    async def chat(self, messages: list[OllamaMessage]) -> str:
+    async def chat(
+        self,
+        messages: list[OllamaMessage],
+        *,
+        response_format: str | dict[str, Any] | None = None,
+    ) -> str:
         """Send a non-streaming chat request to Ollama and return the reply."""
-        payload = self.build_chat_payload(messages, stream=False)
+        payload = self.build_chat_payload(
+            messages, stream=False, response_format=response_format
+        )
         try:
             async with self._build_client() as client:
                 response = await client.post("/api/chat", json=payload)
