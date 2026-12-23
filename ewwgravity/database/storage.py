@@ -140,7 +140,7 @@ class WorkflowStorage:
             return None
 
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_SCHEMA_SQL)
+            conn.executescript(_SCHEMA_SQL)
             row = conn.execute(
                 "SELECT payload_json FROM workflow_tasks WHERE task_id = ?",
                 (task_id,),
@@ -156,7 +156,7 @@ class WorkflowStorage:
             return []
 
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_SCHEMA_SQL)
+            conn.executescript(_SCHEMA_SQL)
             rows = conn.execute(
                 """
                 SELECT payload_json
@@ -181,7 +181,7 @@ class WorkflowStorage:
             return []
 
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_SCHEMA_SQL)
+            conn.executescript(_SCHEMA_SQL)
             rows = conn.execute(
                 """
                 SELECT
@@ -226,7 +226,7 @@ class WorkflowStorage:
             return None
 
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_SCHEMA_SQL)
+            conn.executescript(_SCHEMA_SQL)
             row = conn.execute(
                 """
                 SELECT summary_json, file_hash, chunk_hash
@@ -289,7 +289,7 @@ class WorkflowStorage:
         if not self.db_path.is_file():
             return 0
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(_SCHEMA_SQL)
+            conn.executescript(_SCHEMA_SQL)
             cur = conn.execute(
                 """
                 DELETE FROM context_chunk_cache

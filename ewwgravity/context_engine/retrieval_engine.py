@@ -316,7 +316,12 @@ class RetrievalEngine:
                 or t.lower() in chunk_sym_low
                 or t.lower() in path_low
             ]
-            if matched_terms:
+            if chunk_sym_low and any(
+                t.lower() == chunk_sym_low for t in intent.search_terms
+            ):
+                score += 0.9
+                reasons.append(f"exact_symbol_term:{chunk.symbol_name}")
+            elif matched_terms:
                 ratio = len(matched_terms) / len(intent.search_terms)
                 score += round(0.55 * ratio, 3)
                 reasons.append(f"keywords:{','.join(matched_terms[:4])}")
