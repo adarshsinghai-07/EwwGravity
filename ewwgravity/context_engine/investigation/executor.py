@@ -30,6 +30,7 @@ from ewwgravity.context_engine.investigation.models import (
     InvestigationPlan,
     InvestigationResult,
     InvestigationStatus,
+    InvestigationType,
     RouteMatch,
 )
 from ewwgravity.context_engine.investigation.relationship_analyzer import (
@@ -94,11 +95,31 @@ class InvestigationExecutor:
 
         index_store = RepositoryIndexStore(root)
         indexed_files_map = index_store.get_indexed_files()
-        workspace_files = (
-            sorted(indexed_files_map.keys())[: plan.max_files_to_scan]
+        raw_workspace_files = (
+            sorted(indexed_files_map.keys())
             if indexed_files_map
-            else self.file_resolver.list_workspace_files(root)[: plan.max_files_to_scan]
+            else self.file_resolver.list_workspace_files(root)
         )
+        ranking_terms = list(plan.target.keywords or [])
+        if plan.target.api_topic:
+            ranking_terms.extend(
+                part
+                for part in plan.target.api_topic.replace("/", " ").split()
+                if len(part) >= 2
+            )
+        if plan.target.symbol_name:
+            ranking_terms.append(plan.target.symbol_name)
+        workspace_files = self._rank_investigation_paths(
+            raw_workspace_files,
+            ranking_terms,
+            route_bias=(
+                plan.investigation_type
+                in {
+                    InvestigationType.API_ANALYSIS,
+                    InvestigationType.EXECUTION_FLOW_ANALYSIS,
+                }
+            ),
+        )[: max(plan.max_files_to_scan, 300)]
         state = _ExecutionState(
             root=root,
             workspace_files=workspace_files,
@@ -337,35 +358,88 @@ class InvestigationExecutor:
             state.unsuccessful_searches.append(f"resolve:{plan.target.file_path}")
             state.missing_information.append(res.message)
 
+    @staticmethod
+    def _rank_investigation_paths(
+        files: list[str], terms: list[str], *, route_bias: bool = False
+    ) -> list[str]:
+        """Prioritize core application files above scratch scripts, migrations, and tests."""
+        low_terms = [t.lower() for t in terms if len(t) >= 2]
+        route_hints = ("route", "router", "api", "controller", "view", "endpoint", "main")
+        core_dirs = ("/app/", "/src/", "/api/", "/routers/", "/routes/", "/services/", "/repositories/", "/core/")
+        scratch_prefixes = ("old_", "debug_", "check_", "tmp_", "test_", "verify_")
+        backup_dir_cues = ("/new folder/", "/new_folder/", "/backup/", "/backups/", "/archive/", "/copy of ", "/old/")
+        code_exts = {".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".rs", ".rb", ".php", ".cs"}
+
+        def sort_key(rel: str) -> tuple[int, int, int, int, str]:
+            base_tier = RetrievalEngine._path_priority_tier(rel)
+            low = f"/{rel.lower()}"
+            name = Path(rel).name.lower()
+            ext = Path(rel).suffix.lower()
+            is_backup_dir = any(cue in low for cue in backup_dir_cues)
+            is_scratch = any(name.startswith(pref) for pref in scratch_prefixes) or "/scripts/" in low
+            in_core_dir = any(seg in low for seg in core_dirs)
+            # Effective tier: 0 = core source dir, 1 = other code, 2 = scratch/backup/scripts, 3 = tests, 4 = migrations
+            if base_tier == 2:
+                eff_tier = 4
+            elif base_tier == 1:
+                eff_tier = 3
+            elif is_backup_dir or is_scratch:
+                eff_tier = 2
+            elif in_core_dir:
+                eff_tier = 0
+            else:
+                eff_tier = 1
+
+            non_code_penalty = 0 if ext in code_exts else 1
+            term_hits = sum(1 for t in low_terms if t in low)
+            route_hit = (
+                0
+                if not route_bias
+                else (0 if any(h in low for h in route_hints) else 1)
+            )
+            return (eff_tier, non_code_penalty, -term_hits, route_hit, rel)
+
+        return sorted(files, key=sort_key)
+
     def _op_search_routes(
         self, plan: InvestigationPlan, state: _ExecutionState
     ) -> None:
-        terms = [t.lower() for t in (plan.target.keywords or []) if len(t) >= 2]
+        stop_route_words = {
+            "api",
+            "apis",
+            "endpoint",
+            "endpoints",
+            "route",
+            "routes",
+            "how",
+            "work",
+            "works",
+            "flow",
+        }
+        terms = [
+            t.lower()
+            for t in (plan.target.keywords or [])
+            if len(t) >= 2 and t.lower() not in stop_route_words
+        ]
         if plan.target.api_topic:
             for part in plan.target.api_topic.lower().replace("/", " ").split():
-                if len(part) >= 2 and part not in terms and part != "api":
+                if len(part) >= 2 and part not in terms and part not in stop_route_words:
                     terms.append(part)
 
-        # Prioritize files likely to define routes/controllers
-        prioritized = sorted(
-            state.workspace_files,
-            key=lambda p: (
-                0
-                if any(
-                    hint in p.lower()
-                    for hint in ("route", "router", "api", "controller", "view", "endpoint", "app", "main", "admin", "order", "refund")
-                )
-                else 1,
-                p,
-            ),
-        )[:90]
+        prioritized = self._rank_investigation_paths(
+            state.workspace_files, terms, route_bias=True
+        )[:140]
 
-        matched_routes: list[RouteMatch] = []
+        scored_routes: list[tuple[tuple[int, int, int, int, str], RouteMatch]] = []
+        write_intent = any(t in {"create", "add", "new", "place", "submit", "post"} for t in terms)
         for rel in prioritized:
             artifacts = state.get_artifacts(rel)
             if not artifacts or not artifacts.routes:
                 continue
             state.limitations.extend(artifacts.warnings)
+            file_tier = 0 if any(seg in f"/{rel.lower()}" for seg in ("/app/", "/src/", "/api/", "/routers/")) else 1
+            if any(Path(rel).name.lower().startswith(p) for p in ("old_", "debug_", "check_")):
+                file_tier = 2
             for route in artifacts.routes:
                 if plan.target.http_method and route.http_method != plan.target.http_method:
                     continue
@@ -373,7 +447,37 @@ class InvestigationExecutor:
                     f"{route.endpoint_path} {route.handler_name or ''} {rel}"
                 ).lower()
                 if not terms or any(t in haystack for t in terms):
-                    matched_routes.append(route)
+                    distinct_hits = sum(1 for t in set(terms) if t in haystack)
+                    handler_hits = sum(
+                        1
+                        for t in set(terms)
+                        if t in f"{route.endpoint_path} {route.handler_name or ''}".lower()
+                    )
+                    method_bonus = 0 if (write_intent and route.http_method == "POST") else 1
+                    scored_routes.append(
+                        (
+                            (-distinct_hits, -handler_hits, file_tier, method_bonus, f"{rel}:{route.start_line}"),
+                            route,
+                        )
+                    )
+
+        scored_routes.sort(key=lambda item: item[0])
+        # When multi-term or domain-noun matches exist (e.g. matching both "create" and "order"),
+        # drop routes that matched ONLY a generic CRUD verb like "create" or "get".
+        generic_verbs = {"create", "get", "list", "update", "delete", "add", "edit", "show", "fetch"}
+        non_generic_terms = {t for t in terms if t not in generic_verbs}
+        if non_generic_terms:
+            noun_matched = [
+                item[1]
+                for item in scored_routes
+                if any(
+                    nt in f"{item[1].endpoint_path} {item[1].handler_name or ''} {item[1].relative_path}".lower()
+                    for nt in non_generic_terms
+                )
+            ]
+            matched_routes = noun_matched or [item[1] for item in scored_routes]
+        else:
+            matched_routes = [item[1] for item in scored_routes]
 
         if not matched_routes:
             state.unsuccessful_searches.append(
@@ -396,7 +500,7 @@ class InvestigationExecutor:
             ev = state.add_evidence(
                 relative_path=route.relative_path,
                 start_line=route.start_line,
-                end_line=min(route.end_line, route.start_line + 30),
+                end_line=min(route.end_line, route.start_line + 65),
                 symbol_name=route.handler_name,
                 evidence_type=EvidenceType.ROUTE,
                 reason=(
@@ -655,12 +759,16 @@ class InvestigationExecutor:
         # Follow callee definitions across modules up to 2 hops (controller -> service -> repo)
         seen_hop_symbols: set[str] = set()
         pending_symbols = set(next_hop_symbols)
+        ranked_hop_files = self._rank_investigation_paths(
+            state.workspace_files,
+            [*plan.target.keywords, "service", "repository", "repo", "model"],
+        )[:160]
         for _depth in range(2):
             if not pending_symbols:
                 break
             seen_hop_symbols.update(pending_symbols)
             newly_discovered: set[str] = set()
-            for rel in state.workspace_files[:80]:
+            for rel in ranked_hop_files:
                 artifacts = state.get_artifacts(rel)
                 lines = state.get_lines(rel)
                 if not artifacts or not lines:

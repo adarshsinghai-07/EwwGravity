@@ -534,3 +534,32 @@ def test_chat_and_agent_mode_end_to_end_hybrid_routing(tmp_path: Path) -> None:
         assert agent_ctx.retrieval.direct_matches or agent_ctx.retrieval.related_chunks
 
     asyncio.run(scenario())
+
+
+def test_casual_api_work_queries_route_to_search_code_without_llm() -> None:
+    detector = IntentDetector()
+
+    async def scenario() -> None:
+        def fail_if_called(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("LLM should not be called for clear API/conceptual queries")
+
+        client = _build_client(fail_if_called)
+
+        for query in (
+            "how the create order api work",
+            "how create order endpoint works",
+            "explain the refund route flow",
+        ):
+            decision = await detector.detect_hybrid(query, ollama_client=client)
+            assert decision.intent.intent == IntentType.SEARCH_CODE
+            assert decision.strategy == "deterministic"
+            assert decision.used_llm is False
+
+        general = await detector.detect_hybrid(
+            "what is a rest api in general", ollama_client=client
+        )
+        assert general.intent.intent == IntentType.GENERAL_QUESTION
+        assert general.strategy == "deterministic"
+        assert general.used_llm is False
+
+    asyncio.run(scenario())

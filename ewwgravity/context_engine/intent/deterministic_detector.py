@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from ewwgravity.context_engine.intent.entity_extractor import EntityExtractor
 from ewwgravity.context_engine.intent.intent_models import DeterministicResult
 from ewwgravity.context_engine.models import DetectedIntent, IntentType
@@ -139,6 +141,19 @@ _AMBIGUOUS_PROJECT_CUES = (
     "invoked",
 )
 
+_API_ENTITY_RE = re.compile(r"\b(?:api|apis|endpoint|endpoints|route|routes)\b", re.IGNORECASE)
+_API_ACTION_RE = re.compile(
+    r"\b(?:how|work|works|working|flow|trace|explain|handle|handles|handled|process|processes|when|where)\b",
+    re.IGNORECASE,
+)
+_CONCEPTUAL_BLOCKERS = (
+    "what is ",
+    "what are ",
+    "in general",
+    "difference between ",
+    "definition of ",
+)
+
 
 class DeterministicDetector:
     """Fast regex and phrase-based first-stage intent detector (zero LLM calls)."""
@@ -265,10 +280,17 @@ class DeterministicDetector:
                 entities=entities,
             )
 
-        # 6. Clear keyword project search ("find where the database connection is initialized")
-        if any(phrase in lowered for phrase in _SEARCH_PHRASES) and any(
+        # 6. Clear keyword project search ("find where the database connection is initialized"
+        #    or casual workspace API questions like "how the create order api work")
+        is_explicit_search = any(phrase in lowered for phrase in _SEARCH_PHRASES) and any(
             hint in lowered for hint in _SEARCH_CONTEXT_HINTS
-        ):
+        )
+        is_casual_api_work_query = (
+            bool(_API_ENTITY_RE.search(lowered))
+            and bool(_API_ACTION_RE.search(lowered))
+            and not any(blocker in lowered for blocker in _CONCEPTUAL_BLOCKERS)
+        )
+        if is_explicit_search or is_casual_api_work_query:
             return DeterministicResult(
                 intent=DetectedIntent(
                     intent=IntentType.SEARCH_CODE,
@@ -280,9 +302,11 @@ class DeterministicDetector:
             )
 
         # 7. Check whether general fallback is actually an ambiguous conceptual project query
-        has_ambiguous_cue = any(cue in lowered for cue in _AMBIGUOUS_PROJECT_CUES) or (
-            entities.references_previous_file
-        )
+        is_conceptual = any(blocker in lowered for blocker in _CONCEPTUAL_BLOCKERS)
+        has_ambiguous_cue = (
+            any(cue in lowered for cue in _AMBIGUOUS_PROJECT_CUES)
+            or entities.references_previous_file
+        ) and not is_conceptual
         return DeterministicResult(
             intent=DetectedIntent(
                 intent=IntentType.GENERAL_QUESTION,

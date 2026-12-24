@@ -42,8 +42,8 @@ Allowed intents:
 - EXPLAIN_SYMBOL: User wants to understand a specific function, class, or method.
 - SUMMARIZE_FILE: User wants a high-level summary of a specific file.
 - SUMMARIZE_PROJECT: User wants an overview of the entire project architecture.
-- SEARCH_CODE: User asks where/how functionality, startup, auth, DB, routes, or behavior is implemented in this project.
-- GENERAL_QUESTION: Pure general programming question unrelated to reading this workspace.
+- SEARCH_CODE: User asks where/how ANY feature, API, endpoint, route, startup, auth, DB, or behavior works or is implemented (even casually phrased without saying "in this project").
+- GENERAL_QUESTION: Pure general programming syntax/concept question clearly unrelated to reading this workspace (e.g. "What is a Python decorator?").
 
 Output schema:
 {

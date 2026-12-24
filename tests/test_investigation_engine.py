@@ -363,3 +363,66 @@ def test_evidence_verifier_non_python_prompt_injection_and_modes(
             assert any("refund_service" in r for r in responses)
 
     asyncio.run(scenario())
+
+
+def test_investigation_fastapi_router_prefix_and_prioritizes_core_over_backup(
+    tmp_path: Path,
+) -> None:
+    """Verify APIRouter(prefix='/orders') + @router.post('') and core app ranking over backup folders."""
+    # Backup directory sorting alphabetically before 'backend-dev'
+    (tmp_path / "New folder" / "backend").mkdir(parents=True)
+    for idx in range(130):
+        (tmp_path / "New folder" / "backend" / f"scratch_{idx:03d}.py").write_text(
+            "def dummy_order_helper():\n    return None\n",
+            encoding="utf-8",
+        )
+    (tmp_path / "old_routes.py").write_text(
+        "@app.get('/legacy-orders')\ndef legacy_orders():\n    return []\n",
+        encoding="utf-8",
+    )
+
+    # Real FastAPI layout under backend-dev/app
+    (tmp_path / "backend-dev" / "app" / "api" / "v1" / "customer").mkdir(parents=True)
+    (tmp_path / "backend-dev" / "app" / "core" / "services").mkdir(parents=True)
+    (tmp_path / "backend-dev" / "app" / "core" / "services" / "orders.py").write_text(
+        "class OrderService:\n"
+        "    async def create_order(self, customer_id: str, payload: dict) -> dict:\n"
+        "        return {'id': 'ord-1', 'customer_id': customer_id}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "backend-dev" / "app" / "api" / "v1" / "customer" / "orders.py").write_text(
+        "from fastapi import APIRouter, status\n"
+        "from app.core.services.orders import OrderService\n\n"
+        'router = APIRouter(prefix="/orders", tags=["Orders"])\n\n'
+        "@router.post(\n"
+        '    "",\n'
+        "    status_code=status.HTTP_201_CREATED,\n"
+        ")\n"
+        "async def create_order(payload: dict):\n"
+        "    service = OrderService()\n"
+        "    return await service.create_order('cust-1', payload)\n",
+        encoding="utf-8",
+    )
+
+    context = create_app_context(workspace_path=tmp_path)
+    engine = ProjectContextEngine(enable_persistent_cache=False)
+
+    async def scenario() -> None:
+        resp = await engine.prepare_context(
+            "how the create order api work",
+            context=context,
+            allow_llm_intent_fallback=False,
+        )
+        assert resp.investigation_type == InvestigationType.API_ANALYSIS.value
+        inv = engine.last_investigation_result
+        assert inv is not None
+        assert any(
+            r.http_method == "POST"
+            and r.endpoint_path == "/orders"
+            and r.handler_name == "create_order"
+            for r in inv.routes
+        )
+        assert "backend-dev/app/api/v1/customer/orders.py" in resp.system_context_block
+        assert "OrderService.create_order" in resp.system_context_block
+
+    asyncio.run(scenario())

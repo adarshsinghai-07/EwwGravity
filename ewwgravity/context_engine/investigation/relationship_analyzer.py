@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from ewwgravity.context_engine.investigation.models import (
 _MAX_ANALYZE_BYTES = 1_500_000
 
 _PY_ROUTE_DECORATOR_RE = re.compile(
-    r"^\s*@\s*[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|patch|delete|options|head|route|api_route)\(\s*['\"]([^'\"]+)['\"](.*)",
+    r"^\s*@\s*([A-Za-z_][A-Za-z0-9_.]*)\.(get|post|put|patch|delete|options|head|route|api_route)\(\s*['\"]([^'\"]*)['\"](.*)",
     re.IGNORECASE,
 )
 _JS_ROUTE_RE = re.compile(
@@ -169,7 +170,9 @@ class RelationshipAnalyzer:
     ) -> FileAnalysisArtifacts | None:
         """Use Python's ast module safely for Python source files."""
         try:
-            tree = ast.parse(source, filename=relative_path)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(source, filename=relative_path)
         except SyntaxError:
             return None
 
@@ -177,6 +180,7 @@ class RelationshipAnalyzer:
             relative_path=relative_path, language="Python"
         )
         alias_map: dict[str, str] = {}
+        router_prefixes = self._extract_python_router_prefixes(tree)
 
         for node in tree.body:
             if isinstance(node, ast.Import):
@@ -234,11 +238,21 @@ class RelationshipAnalyzer:
                     if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         qual = f"{node.name}.{child.name}"
                         self._extract_python_callable(
-                            relative_path, child, qual, lines, artifacts
+                            relative_path,
+                            child,
+                            qual,
+                            lines,
+                            artifacts,
+                            router_prefixes=router_prefixes,
                         )
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 self._extract_python_callable(
-                    relative_path, node, node.name, lines, artifacts
+                    relative_path,
+                    node,
+                    node.name,
+                    lines,
+                    artifacts,
+                    router_prefixes=router_prefixes,
                 )
 
         # Also catch module-level calls (e.g. if __name__ == "__main__": main() or router registration)
@@ -258,6 +272,48 @@ class RelationshipAnalyzer:
 
         return artifacts
 
+    @staticmethod
+    def _extract_python_router_prefixes(tree: ast.Module) -> dict[str, str]:
+        """Extract FastAPI APIRouter / Flask Blueprint variable prefixes defined in module scope."""
+        prefixes: dict[str, str] = {}
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            call = node.value
+            if not isinstance(call, ast.Call):
+                continue
+            ctor_name = ""
+            if isinstance(call.func, ast.Name):
+                ctor_name = call.func.id
+            elif isinstance(call.func, ast.Attribute):
+                ctor_name = call.func.attr
+            if ctor_name not in {"APIRouter", "Blueprint"}:
+                continue
+            prefix_val = ""
+            for kw in call.keywords:
+                if kw.arg in {"prefix", "url_prefix"} and isinstance(
+                    kw.value, ast.Constant
+                ) and isinstance(kw.value.value, str):
+                    prefix_val = kw.value.value
+                    break
+            if not prefix_val:
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    prefixes[target.id] = prefix_val.rstrip("/")
+        return prefixes
+
+    @staticmethod
+    def _combine_route_path(prefix: str, path: str) -> str:
+        """Join a router prefix and decorator subpath cleanly."""
+        clean_prefix = prefix.rstrip("/")
+        clean_path = path.strip()
+        if not clean_prefix:
+            return clean_path or "/"
+        if not clean_path or clean_path == "/":
+            return clean_prefix or "/"
+        return f"{clean_prefix}/{clean_path.lstrip('/')}"
+
     def _extract_python_callable(
         self,
         relative_path: str,
@@ -265,6 +321,8 @@ class RelationshipAnalyzer:
         qual_name: str,
         lines: list[str],
         artifacts: FileAnalysisArtifacts,
+        *,
+        router_prefixes: dict[str, str] | None = None,
     ) -> None:
         end_ln = fn_node.end_lineno or fn_node.lineno
         kind = "async_function" if isinstance(fn_node, ast.AsyncFunctionDef) else "function"
@@ -277,19 +335,23 @@ class RelationshipAnalyzer:
             if "Depends" in default_src or "Security" in default_src:
                 deps_found.append(default_src[:80])
 
+        prefixes = router_prefixes or {}
         for dec in fn_node.decorator_list:
             dec_src = ast.unparse(dec) if hasattr(ast, "unparse") else ""
             dec_match = _PY_ROUTE_DECORATOR_RE.match("@" + dec_src)
             if dec_match:
-                method = dec_match.group(1).upper()
+                router_var = dec_match.group(1).split(".")[0]
+                method = dec_match.group(2).upper()
+                tail = dec_match.group(4)
                 if method == "ROUTE":
-                    m_search = re.search(r"methods\s*=\s*\[([^\]]+)\]", dec_src)
+                    m_search = re.search(r"methods\s*=\s*\[([^\]]+)\]", tail or dec_src)
                     method = (
                         m_search.group(1).replace("'", "").replace('"', "").strip().upper()
                         if m_search
                         else "ANY"
                     )
-                path_val = dec_match.group(2)
+                raw_path = dec_match.group(3)
+                path_val = self._combine_route_path(prefixes.get(router_var, ""), raw_path)
                 artifacts.routes.append(
                     RouteMatch(
                         relative_path=relative_path,
