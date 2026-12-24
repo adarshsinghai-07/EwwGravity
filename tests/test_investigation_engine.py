@@ -425,4 +425,13 @@ def test_investigation_fastapi_router_prefix_and_prioritizes_core_over_backup(
         assert "backend-dev/app/api/v1/customer/orders.py" in resp.system_context_block
         assert "OrderService.create_order" in resp.system_context_block
 
+        flow_resp = await engine.prepare_context(
+            "how order will placed from starting to end",
+            context=context,
+            allow_llm_intent_fallback=False,
+        )
+        assert flow_resp.investigation_type == InvestigationType.EXECUTION_FLOW_ANALYSIS.value
+        assert "POST /orders" in flow_resp.system_context_block
+        assert "OrderService.create_order" in flow_resp.system_context_block
+
     asyncio.run(scenario())

@@ -139,6 +139,34 @@ _AMBIGUOUS_PROJECT_CUES = (
     "refund",
     "called",
     "invoked",
+    "starting to end",
+    "start to end",
+    "start to finish",
+    "lifecycle",
+    "workflow",
+    "placed",
+    "checkout",
+    "order",
+    "payment",
+    "booking",
+    "notification",
+    "kitchen",
+)
+
+_FLOW_LIFECYCLE_PHRASES = (
+    "starting to end",
+    "start to end",
+    "start to finish",
+    "beginning to end",
+    "end to end",
+    "end-to-end",
+    "from start to",
+    "step by step",
+    "step-by-step",
+    "complete flow",
+    "full flow",
+    "entire flow",
+    "lifecycle of",
 )
 
 _API_ENTITY_RE = re.compile(r"\b(?:api|apis|endpoint|endpoints|route|routes)\b", re.IGNORECASE)
@@ -280,17 +308,23 @@ class DeterministicDetector:
                 entities=entities,
             )
 
-        # 6. Clear keyword project search ("find where the database connection is initialized"
-        #    or casual workspace API questions like "how the create order api work")
+        # 6. Clear keyword project search ("find where the database connection is initialized",
+        #    casual workspace API questions like "how the create order api work",
+        #    or start-to-end lifecycle flow questions)
+        is_conceptual = any(blocker in lowered for blocker in _CONCEPTUAL_BLOCKERS)
         is_explicit_search = any(phrase in lowered for phrase in _SEARCH_PHRASES) and any(
             hint in lowered for hint in _SEARCH_CONTEXT_HINTS
         )
         is_casual_api_work_query = (
             bool(_API_ENTITY_RE.search(lowered))
             and bool(_API_ACTION_RE.search(lowered))
-            and not any(blocker in lowered for blocker in _CONCEPTUAL_BLOCKERS)
+            and not is_conceptual
         )
-        if is_explicit_search or is_casual_api_work_query:
+        is_flow_lifecycle_query = (
+            any(phrase in lowered for phrase in _FLOW_LIFECYCLE_PHRASES)
+            and not is_conceptual
+        )
+        if is_explicit_search or is_casual_api_work_query or is_flow_lifecycle_query:
             return DeterministicResult(
                 intent=DetectedIntent(
                     intent=IntentType.SEARCH_CODE,
@@ -302,7 +336,6 @@ class DeterministicDetector:
             )
 
         # 7. Check whether general fallback is actually an ambiguous conceptual project query
-        is_conceptual = any(blocker in lowered for blocker in _CONCEPTUAL_BLOCKERS)
         has_ambiguous_cue = (
             any(cue in lowered for cue in _AMBIGUOUS_PROJECT_CUES)
             or entities.references_previous_file

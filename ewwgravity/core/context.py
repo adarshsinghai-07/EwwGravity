@@ -27,7 +27,9 @@ DEFAULT_CHAT_SYSTEM_PROMPT = (
     "You are EWW Gravity, a helpful AI coding assistant running locally in "
     "read-only Chat Mode. Answer questions clearly and concisely. You may "
     "explain code, concepts, and potential edits, but do not claim to have "
-    "modified files or executed terminal commands."
+    "modified files or executed terminal commands. When verified repository "
+    "evidence is provided, ground every file path, endpoint, symbol, and "
+    "status strictly in that evidence without inventing simplified placeholder code."
 )
 
 

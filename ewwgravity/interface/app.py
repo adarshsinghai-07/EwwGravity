@@ -57,6 +57,7 @@ from ewwgravity.core.session import (
 from ewwgravity.database.storage import WorkflowStorage
 from ewwgravity.interface.activity_panel import ActivityPanel
 from ewwgravity.interface.header import HeaderPanel
+from ewwgravity.interface.live_trace import LiveTracePanel
 from ewwgravity.interface.prompt_input import PromptInputPanel
 from ewwgravity.interface.welcome import WelcomePanel
 from ewwgravity.interface.workspace_panel import WorkspacePanel
@@ -395,14 +396,14 @@ class EWWGravityApp(App[None]):
         for placeholder in conversation_log.query("#conversation-empty"):
             placeholder.remove()
 
-        indicator = Static(
+        trace_panel = LiveTracePanel(
             "Discovering project files...",
-            classes="generating-indicator",
+            title="Repository Indexing (White-Box)",
         )
         response_widget = Static("", classes="system-notification")
         entry = Vertical(
             Static(f"> {raw_prompt}", classes="user-prompt"),
-            indicator,
+            trace_panel,
             response_widget,
             classes="conversation-entry",
         )
@@ -413,7 +414,7 @@ class EWWGravityApp(App[None]):
 
         self.run_worker(
             self._run_repository_index_worker(
-                full_reindex, indicator, response_widget
+                full_reindex, trace_panel, response_widget
             ),
             exclusive=True,
             group="repo-index",
@@ -422,14 +423,16 @@ class EWWGravityApp(App[None]):
     async def _run_repository_index_worker(
         self,
         full_reindex: bool,
-        indicator: Static,
+        trace_panel: LiveTracePanel,
         response_widget: Static,
     ) -> None:
         """Execute incremental RepositoryIndexer in background worker."""
         main_scroll = self.query_one("#main-scroll", VerticalScroll)
 
         async def on_progress(stage: str) -> None:
-            indicator.update(stage)
+            await trace_panel.add_event(stage)
+            main_scroll.scroll_end(animate=False)
+            await asyncio.sleep(0)
 
         try:
             stats = await self.mode_manager.context_engine.index_repository(
@@ -443,15 +446,15 @@ class EWWGravityApp(App[None]):
             )
             response_widget.update(summary)
         except asyncio.CancelledError:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             raise
         except Exception as exc:  # noqa: BLE001
             response_widget.set_classes("error-note")
             response_widget.update(f"Repository indexing failed: {exc}")
         finally:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             main_scroll.scroll_end(animate=False)
 
     async def _start_chat_stream(
@@ -471,18 +474,17 @@ class EWWGravityApp(App[None]):
         header.set_mode(self.context.mode)
         header.set_ollama_status(OllamaStatusState.GENERATING)
 
-        indicator = Static(
-            OllamaStatusState.GENERATING.value,
-            classes="generating-indicator",
-        )
+        trace_panel = LiveTracePanel(OllamaStatusState.GENERATING.value)
         response_widget = Static("", classes="assistant-response")
 
-        children: list[Static] = [Static(f"> {raw_prompt}", classes="user-prompt")]
+        children: list[Static | LiveTracePanel] = [
+            Static(f"> {raw_prompt}", classes="user-prompt")
+        ]
         if switch_response is not None and getattr(switch_response, "message", None):
             children.append(
                 Static(switch_response.message, classes="system-notification")
             )
-        children.extend([indicator, response_widget])
+        children.extend([trace_panel, response_widget])
 
         entry = Vertical(*children, classes="conversation-entry")
         await conversation_log.mount(entry)
@@ -494,7 +496,7 @@ class EWWGravityApp(App[None]):
             self._stream_chat_worker(
                 chat_message,
                 entry,
-                indicator,
+                trace_panel,
                 response_widget,
                 selected_file_override=selected_file_override,
             ),
@@ -506,7 +508,7 @@ class EWWGravityApp(App[None]):
         self,
         chat_message: str,
         entry: Vertical,
-        indicator: Static,
+        trace_panel: LiveTracePanel,
         response_widget: Static,
         *,
         selected_file_override: str | None = None,
@@ -517,7 +519,9 @@ class EWWGravityApp(App[None]):
         accumulated: list[str] = []
 
         async def on_context_progress(stage: str) -> None:
-            indicator.update(f"Context Engine: {stage}")
+            await trace_panel.add_event(stage)
+            main_scroll.scroll_end(animate=False)
+            await asyncio.sleep(0)
 
         try:
             async for chunk in self.mode_manager.chat_handler.stream_response(
@@ -532,8 +536,8 @@ class EWWGravityApp(App[None]):
                 response_widget.update("".join(accumulated))
                 main_scroll.scroll_end(animate=False)
         except asyncio.CancelledError:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             raise
         except Exception as exc:  # noqa: BLE001
             self._handle_worker_exception(header, response_widget, exc)
@@ -568,8 +572,8 @@ class EWWGravityApp(App[None]):
                     )
                 )
         finally:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             main_scroll.scroll_end(animate=False)
 
     async def _mount_paginated_source_entry(
@@ -652,18 +656,20 @@ class EWWGravityApp(App[None]):
         header.set_mode(self.context.mode)
         header.set_ollama_status(OllamaStatusState.GENERATING)
 
-        indicator = Static(
+        trace_panel = LiveTracePanel(
             "Manager Agent: Received coding request.",
-            classes="generating-indicator",
+            title="Agent Pipeline Trace (White-Box)",
         )
         response_widget = Static("", classes="assistant-response")
 
-        children: list[Static] = [Static(f"> {raw_prompt}", classes="user-prompt")]
+        children: list[Static | LiveTracePanel] = [
+            Static(f"> {raw_prompt}", classes="user-prompt")
+        ]
         if switch_response is not None and getattr(switch_response, "message", None):
             children.append(
                 Static(switch_response.message, classes="system-notification")
             )
-        children.extend([indicator, response_widget])
+        children.extend([trace_panel, response_widget])
 
         entry = Vertical(*children, classes="conversation-entry")
         await conversation_log.mount(entry)
@@ -673,7 +679,7 @@ class EWWGravityApp(App[None]):
 
         self.run_worker(
             self._run_manager_agent_worker(
-                instruction, queued_task, indicator, response_widget
+                instruction, queued_task, trace_panel, response_widget
             ),
             exclusive=True,
             group="agent-manager",
@@ -683,7 +689,7 @@ class EWWGravityApp(App[None]):
         self,
         instruction: str,
         queued_task: AgentTask,
-        indicator: Static,
+        trace_panel: LiveTracePanel,
         response_widget: Static,
     ) -> None:
         """Analyze an Agent Mode instruction asynchronously via ManagerAgent."""
@@ -692,7 +698,9 @@ class EWWGravityApp(App[None]):
         main_scroll = self.query_one("#main-scroll", VerticalScroll)
 
         async def on_progress(step_text: str) -> None:
-            indicator.update(step_text)
+            await trace_panel.add_event(step_text)
+            main_scroll.scroll_end(animate=False)
+            await asyncio.sleep(0)
 
         try:
             managed_task = (
@@ -712,8 +720,8 @@ class EWWGravityApp(App[None]):
                 )
             )
         except asyncio.CancelledError:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             raise
         except Exception as exc:  # noqa: BLE001
             self._handle_worker_exception(header, response_widget, exc)
@@ -730,8 +738,8 @@ class EWWGravityApp(App[None]):
             self.mode_manager.last_ollama_status = OllamaStatusState.COMPLETED.value
             header.set_ollama_status(OllamaStatusState.COMPLETED)
         finally:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             main_scroll.scroll_end(animate=False)
 
     def _handle_worker_exception(
@@ -775,13 +783,13 @@ class EWWGravityApp(App[None]):
         header = self.query_one("#header-panel", HeaderPanel)
         header.set_ollama_status(OllamaStatusState.GENERATING)
 
-        indicator = Static(
+        trace_panel = LiveTracePanel(
             "Developer Agent: Preparing approved plan...",
-            classes="generating-indicator",
+            title="Execution Pipeline Trace (White-Box)",
         )
         response_widget = Static("", classes="assistant-response")
         entry = Vertical(
-            indicator,
+            trace_panel,
             response_widget,
             classes="conversation-entry",
         )
@@ -791,7 +799,7 @@ class EWWGravityApp(App[None]):
         main_scroll.scroll_end(animate=False)
 
         self.run_worker(
-            self._run_implementation_worker(task, indicator, response_widget),
+            self._run_implementation_worker(task, trace_panel, response_widget),
             exclusive=True,
             group="developer-execution",
         )
@@ -799,7 +807,7 @@ class EWWGravityApp(App[None]):
     async def _run_implementation_worker(
         self,
         task: ManagedTask,
-        indicator: Static,
+        trace_panel: LiveTracePanel,
         response_widget: Static,
     ) -> None:
         """Run DeveloperAgent + FileManagerAgent without blocking the TUI."""
@@ -808,7 +816,9 @@ class EWWGravityApp(App[None]):
         main_scroll = self.query_one("#main-scroll", VerticalScroll)
 
         async def on_progress(step_text: str) -> None:
-            indicator.update(step_text)
+            await trace_panel.add_event(step_text)
+            main_scroll.scroll_end(animate=False)
+            await asyncio.sleep(0)
 
         try:
             report = await self.mode_manager.agent_handler.implement_approved_plan(
@@ -826,8 +836,8 @@ class EWWGravityApp(App[None]):
                 on_progress=on_progress,
             )
         except asyncio.CancelledError:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             raise
         except Exception as exc:  # noqa: BLE001
             self._handle_worker_exception(header, response_widget, exc)
@@ -855,8 +865,8 @@ class EWWGravityApp(App[None]):
             self.mode_manager.last_ollama_status = OllamaStatusState.COMPLETED.value
             header.set_ollama_status(OllamaStatusState.COMPLETED)
         finally:
-            if indicator.is_mounted:
-                await indicator.remove()
+            if trace_panel.is_mounted:
+                await trace_panel.remove()
             main_scroll.scroll_end(animate=False)
 
     def _apply_stream_error(

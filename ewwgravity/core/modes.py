@@ -243,6 +243,11 @@ class ChatModeHandler:
         )
         chunks: list[str] = []
 
+        if on_context_progress is not None:
+            await on_context_progress(
+                f"[Model] Streaming response from {context.ollama.model}..."
+            )
+
         try:
             if context.ollama.stream:
                 async for token in client.stream_chat(ollama_messages):

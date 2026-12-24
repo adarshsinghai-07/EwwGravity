@@ -591,7 +591,10 @@ class RelationshipAnalyzer:
     @staticmethod
     def classify_line_evidence_type(line_text: str) -> EvidenceType | None:
         """Classify architectural layer of a source line conservatively."""
-        low = line_text.lower()
+        stripped = line_text.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*", "*", '"""', "'''", "from ", "import ")):
+            return None
+        low = stripped.lower()
         if any(k in low for k in _AUTH_KEYWORDS):
             return EvidenceType.MIDDLEWARE
         if any(k in low for k in _DB_KEYWORDS):
@@ -602,7 +605,7 @@ class RelationshipAnalyzer:
             return EvidenceType.SERVICE_CALL
         if any(k in low for k in _RESPONSE_KEYWORDS):
             return EvidenceType.RESPONSE
-        if low.strip().startswith(("if ", "elif ", "else:", "match ")):
+        if low.startswith(("if ", "elif ", "else:", "match ")):
             return EvidenceType.CONDITION
         return None
 
@@ -624,7 +627,7 @@ class RelationshipAnalyzer:
         lo = max(1, start_line)
         hi = min(len(lines), max(lo, end_line))
         snippet = "\n".join(
-            f"{ln:>5} | {lines[ln - 1]}" for ln in range(lo, min(hi, lo + 35) + 1)
+            f"{ln:>5} | {lines[ln - 1]}" for ln in range(lo, min(hi, lo + 85) + 1)
         )
         return EvidenceItem(
             evidence_id=evidence_id,

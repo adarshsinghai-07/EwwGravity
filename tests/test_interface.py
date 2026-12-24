@@ -524,3 +524,85 @@ def test_tui_agent_mode_runs_manager_agent_and_updates_activity(
             )
 
     asyncio.run(run())
+
+
+def test_white_box_live_trace_visible_during_processing_and_removed_after(
+    tmp_path: Path,
+) -> None:
+    """Verify live file/code trace renders while running and disappears after response."""
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "orders.py").write_text(
+        "@router.post('/orders')\n"
+        "def create_order(payload: dict) -> dict:\n"
+        "    return {'id': 1, 'payload': payload}\n",
+        encoding="utf-8",
+    )
+
+    chat_started = asyncio.Event()
+    allow_chat_finish = asyncio.Event()
+
+    async def gated_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "qwen2.5-coder:7b"}]},
+            )
+        chat_started.set()
+        await allow_chat_finish.wait()
+        body = (
+            json.dumps(
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "create_order handles POST /orders in app/orders.py.",
+                    },
+                    "done": True,
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+        return httpx.Response(200, content=body)
+
+    async def scenario() -> None:
+        client = OllamaClient(transport=httpx.MockTransport(gated_transport))
+        app = EWWGravityApp(workspace_path=tmp_path, ollama_client=client)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+
+            await pilot.click("#prompt-input")
+            await pilot.press(*"/chat how the create order api work")
+            await pilot.press("enter")
+
+            # Wait until context/investigation completed and Ollama call is in flight
+            await asyncio.wait_for(chat_started.wait(), timeout=5.0)
+            await pilot.pause(0.05)
+
+            # While processing: white-box panel is visible with file & code trace lines
+            trace_panels = app.query(".live-trace-panel")
+            assert len(trace_panels) == 1
+            trace_panel = trace_panels.first()
+            trace_text = "\n".join(
+                str(w.content)
+                for w in trace_panel.query("Static")
+            )
+            assert any("[Intent]" in ev for ev in trace_panel.events)
+            assert "[Scan]" in trace_text or "[Explore]" in trace_text
+            assert "app/orders.py" in trace_text
+            assert "create_order" in trace_text
+            assert "[Model]" in trace_text
+
+            # Release Ollama response and let worker finish
+            allow_chat_finish.set()
+            await pilot.pause(0.05)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            # After response completes: trace panel is gone, only final response remains
+            assert len(app.query(".live-trace-panel")) == 0
+            assert len(app.query(".live-trace-done")) == 0
+            assert len(app.query(".generating-indicator")) == 0
+            responses = [str(w.content) for w in app.query(".assistant-response")]
+            assert responses == ["create_order handles POST /orders in app/orders.py."]
+
+    asyncio.run(scenario())

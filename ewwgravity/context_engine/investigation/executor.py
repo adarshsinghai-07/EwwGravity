@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -120,6 +121,9 @@ class InvestigationExecutor:
                 }
             ),
         )[: max(plan.max_files_to_scan, 300)]
+        await emit(
+            f"[Scan] Discovered {len(raw_workspace_files)} files; exploring top {len(workspace_files)} prioritized paths"
+        )
         state = _ExecutionState(
             root=root,
             workspace_files=workspace_files,
@@ -130,6 +134,7 @@ class InvestigationExecutor:
         executed_ops: set[tuple[str, str]] = set()
         updated_steps = []
         steps_ran = 0
+        total_planned_steps = min(len(plan.steps), plan.max_steps)
 
         for step in plan.steps:
             if steps_ran >= plan.max_steps:
@@ -160,8 +165,15 @@ class InvestigationExecutor:
             executed_ops.add(op_key)
             steps_ran += 1
 
-            await emit(self._progress_message_for_step(step.operation))
-            step_ev_ids = self._run_operation(step.operation, plan, state)
+            await emit(
+                f"[Step {steps_ran}/{total_planned_steps}] "
+                f"{self._progress_message_for_step(step.operation)}"
+            )
+            step_ev_ids = await asyncio.to_thread(
+                self._run_operation, step.operation, plan, state
+            )
+            for trace_msg in state.drain_traces():
+                await emit(trace_msg)
             step_status = (
                 InvestigationStatus.COMPLETED
                 if step_ev_ids or state.routes or state.relationships
@@ -267,6 +279,7 @@ class InvestigationExecutor:
         techs = TechnologyDetector().detect_technologies(files, configs, languages)
 
         for cfg in configs[:8]:
+            state.trace(f"[Explore] Inspecting config manifest `./{cfg.relative_path}`")
             lines = state.get_lines(cfg.relative_path)
             if lines:
                 state.add_evidence(
@@ -323,6 +336,7 @@ class InvestigationExecutor:
             or rel.endswith("/cli/main.py")
         ]
         for rel in entry_candidates[:6]:
+            state.trace(f"[Explore] Inspecting entry point `./{rel}`")
             lines = state.get_lines(rel)
             if not lines:
                 continue
@@ -414,7 +428,23 @@ class InvestigationExecutor:
             "how",
             "work",
             "works",
+            "working",
             "flow",
+            "will",
+            "would",
+            "can",
+            "should",
+            "from",
+            "starting",
+            "start",
+            "beginning",
+            "to",
+            "end",
+            "finish",
+            "get",
+            "gets",
+            "being",
+            "been",
         }
         terms = [
             t.lower()
@@ -426,13 +456,50 @@ class InvestigationExecutor:
                 if len(part) >= 2 and part not in terms and part not in stop_route_words:
                     terms.append(part)
 
+        # Expand action verb aliases so "placed" also matches "create" handlers
+        synonyms = {
+            "placed": ("place", "create"),
+            "place": ("placed", "create"),
+            "created": ("create", "place"),
+            "create": ("created", "place"),
+            "paid": ("pay", "payment"),
+            "pay": ("paid", "payment"),
+        }
+        search_terms = list(terms)
+        for term in list(terms):
+            for alias in synonyms.get(term, ()):
+                if alias not in search_terms:
+                    search_terms.append(alias)
+
         prioritized = self._rank_investigation_paths(
-            state.workspace_files, terms, route_bias=True
+            state.workspace_files, search_terms, route_bias=True
         )[:140]
 
-        scored_routes: list[tuple[tuple[int, int, int, int, str], RouteMatch]] = []
-        write_intent = any(t in {"create", "add", "new", "place", "submit", "post"} for t in terms)
-        for rel in prioritized:
+        scored_routes: list[tuple[tuple[int, int, int, int, int, int, str], RouteMatch]] = []
+        write_intent = any(
+            t in {"create", "created", "add", "new", "place", "placed", "submit", "post"}
+            for t in search_terms
+        )
+        is_flow_mode = (
+            plan.investigation_type == InvestigationType.EXECUTION_FLOW_ANALYSIS
+        )
+        lifecycle_route_hints = ("/status", "mark-paid", "mark_paid", "/kitchen", "create-payment")
+        secondary_route_hints = (
+            "split",
+            "external",
+            "arrive",
+            "location",
+            "share-receipt",
+            "apply-coupon",
+            "/reports/",
+            "/move",
+            "assign-vehicle",
+            "order-issues",
+        )
+        # Explore prioritized route files and matched endpoints
+        for idx, rel in enumerate(prioritized):
+            if idx < 4:
+                state.trace(f"[Explore] Scanning `./{rel}` for routes")
             artifacts = state.get_artifacts(rel)
             if not artifacts or not artifacts.routes:
                 continue
@@ -443,20 +510,32 @@ class InvestigationExecutor:
             for route in artifacts.routes:
                 if plan.target.http_method and route.http_method != plan.target.http_method:
                     continue
-                haystack = (
-                    f"{route.endpoint_path} {route.handler_name or ''} {rel}"
-                ).lower()
-                if not terms or any(t in haystack for t in terms):
-                    distinct_hits = sum(1 for t in set(terms) if t in haystack)
-                    handler_hits = sum(
-                        1
-                        for t in set(terms)
-                        if t in f"{route.endpoint_path} {route.handler_name or ''}".lower()
-                    )
+                route_sig = f"{route.endpoint_path} {route.handler_name or ''}".lower()
+                haystack = f"{route_sig} {rel}".lower()
+                if not search_terms or any(t in haystack for t in search_terms):
+                    distinct_hits = sum(1 for t in set(search_terms) if t in haystack)
+                    handler_hits = sum(1 for t in set(search_terms) if t in route_sig)
+                    if any(h in route_sig for h in secondary_route_hints) or (
+                        write_intent and route.http_method == "GET" and not any(h in route_sig for h in lifecycle_route_hints)
+                    ):
+                        role_tier = 2
+                    elif is_flow_mode and any(h in route_sig for h in lifecycle_route_hints):
+                        role_tier = 0
+                    else:
+                        role_tier = 0
                     method_bonus = 0 if (write_intent and route.http_method == "POST") else 1
+                    is_primary_create = 0 if any(h in route_sig for h in ("create", "place")) else 1
                     scored_routes.append(
                         (
-                            (-distinct_hits, -handler_hits, file_tier, method_bonus, f"{rel}:{route.start_line}"),
+                            (
+                                role_tier,
+                                is_primary_create if role_tier == 0 else 1,
+                                -distinct_hits,
+                                -handler_hits,
+                                file_tier,
+                                method_bonus,
+                                f"{rel}:{route.start_line}",
+                            ),
                             route,
                         )
                     )
@@ -464,8 +543,21 @@ class InvestigationExecutor:
         scored_routes.sort(key=lambda item: item[0])
         # When multi-term or domain-noun matches exist (e.g. matching both "create" and "order"),
         # drop routes that matched ONLY a generic CRUD verb like "create" or "get".
-        generic_verbs = {"create", "get", "list", "update", "delete", "add", "edit", "show", "fetch"}
-        non_generic_terms = {t for t in terms if t not in generic_verbs}
+        generic_verbs = {
+            "create",
+            "created",
+            "place",
+            "placed",
+            "get",
+            "list",
+            "update",
+            "delete",
+            "add",
+            "edit",
+            "show",
+            "fetch",
+        }
+        non_generic_terms = {t for t in search_terms if t not in generic_verbs}
         if non_generic_terms:
             noun_matched = [
                 item[1]
@@ -489,24 +581,33 @@ class InvestigationExecutor:
             self._op_retrieve_code_context(plan, state)
             return
 
-        # Keep every matching endpoint distinct!
-        for route in matched_routes[:10]:
+        # Keep top matching endpoints distinct; cap heavy excerpts to top 5 routes
+        for route_idx, route in enumerate(matched_routes[:10]):
             state.routes.append(route)
-            if route.relative_path not in state.focus_files:
-                state.focus_files.append(route.relative_path)
-            if route.handler_name and route.handler_name not in state.focus_symbols:
-                state.focus_symbols.append(route.handler_name)
+            if route_idx < 5:
+                state.trace(
+                    f"[Extract] Route `{route.http_method} {route.endpoint_path}` -> "
+                    f"`{route.handler_name or 'anonymous'}` (`./{route.relative_path}:{route.start_line}-{route.end_line}`)"
+                )
+                if route.relative_path not in state.focus_files:
+                    state.focus_files.append(route.relative_path)
+                if route.handler_name and route.handler_name not in state.focus_symbols:
+                    state.focus_symbols.append(route.handler_name)
 
-            ev = state.add_evidence(
-                relative_path=route.relative_path,
-                start_line=route.start_line,
-                end_line=min(route.end_line, route.start_line + 65),
-                symbol_name=route.handler_name,
-                evidence_type=EvidenceType.ROUTE,
-                reason=(
-                    f"Route `{route.http_method} {route.endpoint_path}` handled by "
-                    f"`{route.handler_name or 'anonymous'}`."
-                ),
+            ev = (
+                state.add_evidence(
+                    relative_path=route.relative_path,
+                    start_line=route.start_line,
+                    end_line=min(route.end_line, route.start_line + 65),
+                    symbol_name=route.handler_name,
+                    evidence_type=EvidenceType.ROUTE,
+                    reason=(
+                        f"Route `{route.http_method} {route.endpoint_path}` handled by "
+                        f"`{route.handler_name or 'anonymous'}`."
+                    ),
+                )
+                if route_idx < 5
+                else None
             )
             if ev:
                 state.findings.append(
@@ -548,6 +649,9 @@ class InvestigationExecutor:
                     found_any = True
                     if rel not in state.focus_files:
                         state.focus_files.append(rel)
+                    state.trace(
+                        f"[Extract] Code `{name}` (`./{rel}:{s_ln}-{e_ln}`)"
+                    )
                     if name not in state.focus_symbols:
                         state.focus_symbols.append(name)
                     ev = state.add_evidence(
@@ -559,6 +663,9 @@ class InvestigationExecutor:
                         reason=f"Definition of {kind} `{name}`.",
                     )
                     if ev:
+                        state.trace(
+                            f"[Extract] Symbol `{name}` (`./{rel}:{s_ln}-{e_ln}`)"
+                        )
                         state.findings.append(
                             InvestigationFinding(
                                 finding_id=f"find-{len(state.findings) + 1}",
@@ -716,38 +823,46 @@ class InvestigationExecutor:
 
         next_hop_symbols: set[str] = set()
         for rel in seed_files:
+            state.trace(f"[Explore] Tracing service & DB calls in `./{rel}`")
             artifacts = state.get_artifacts(rel)
             lines = state.get_lines(rel)
             if not artifacts or not lines:
                 continue
 
+            call_ev_count = 0
             for rel_ship in artifacts.relationships:
                 if rel_ship.relationship_type in {"calls", "delegates_to_service", "queries_db"}:
                     src_short = rel_ship.source_symbol.split(".")[-1]
-                    if not seed_symbols or src_short in seed_symbols or rel in state.focus_files:
+                    if not seed_symbols or src_short in seed_symbols:
                         state.relationships.append(rel_ship)
                         next_hop_symbols.add(rel_ship.target_symbol.split(".")[-1])
-                        ev_type = (
-                            EvidenceType.DATABASE_OPERATION
-                            if rel_ship.relationship_type == "queries_db"
-                            else EvidenceType.SERVICE_CALL
-                            if rel_ship.relationship_type == "delegates_to_service"
-                            else EvidenceType.CALL_SITE
-                        )
-                        state.add_evidence(
-                            relative_path=rel,
-                            start_line=max(1, rel_ship.start_line - 1),
-                            end_line=rel_ship.end_line + 2,
-                            symbol_name=rel_ship.source_symbol,
-                            evidence_type=ev_type,
-                            reason=f"`{rel_ship.source_symbol}` invokes `{rel_ship.target_symbol}`.",
-                            confirmed=rel_ship.confirmed,
-                        )
+                        if call_ev_count < 4:
+                            ev_type = (
+                                EvidenceType.DATABASE_OPERATION
+                                if rel_ship.relationship_type == "queries_db"
+                                else EvidenceType.SERVICE_CALL
+                                if rel_ship.relationship_type == "delegates_to_service"
+                                else EvidenceType.CALL_SITE
+                            )
+                            added = state.add_evidence(
+                                relative_path=rel,
+                                start_line=max(1, rel_ship.start_line - 1),
+                                end_line=rel_ship.end_line + 2,
+                                symbol_name=rel_ship.source_symbol,
+                                evidence_type=ev_type,
+                                reason=f"`{rel_ship.source_symbol}` invokes `{rel_ship.target_symbol}`.",
+                                confirmed=rel_ship.confirmed,
+                            )
+                            if added:
+                                call_ev_count += 1
 
+            seed_hits = 0
             for idx, line_text in enumerate(lines, start=1):
+                if seed_hits >= 4:
+                    break
                 layer = RelationshipAnalyzer.classify_line_evidence_type(line_text)
                 if layer in {EvidenceType.DATABASE_OPERATION, EvidenceType.SERVICE_CALL}:
-                    state.add_evidence(
+                    added = state.add_evidence(
                         relative_path=rel,
                         start_line=max(1, idx - 1),
                         end_line=min(len(lines), idx + 2),
@@ -755,6 +870,8 @@ class InvestigationExecutor:
                         evidence_type=layer,
                         reason=f"Detected {layer.value.lower().replace('_', ' ')} at line {idx}.",
                     )
+                    if added:
+                        seed_hits += 1
 
         # Follow callee definitions across modules up to 2 hops (controller -> service -> repo)
         seen_hop_symbols: set[str] = set()
@@ -763,6 +880,10 @@ class InvestigationExecutor:
             state.workspace_files,
             [*plan.target.keywords, "service", "repository", "repo", "model"],
         )[:160]
+        is_flow_mode = (
+            plan.investigation_type == InvestigationType.EXECUTION_FLOW_ANALYSIS
+        )
+        lifecycle_siblings_added = 0
         for _depth in range(2):
             if not pending_symbols:
                 break
@@ -773,35 +894,96 @@ class InvestigationExecutor:
                 lines = state.get_lines(rel)
                 if not artifacts or not lines:
                     continue
+                matched_this_file = False
                 for kind, s_ln, e_ln, name in artifacts.definitions:
-                    if name.split(".")[-1] not in pending_symbols:
+                    if kind == "class":
                         continue
+                    short = name.split(".")[-1]
+                    is_sibling_lifecycle = (
+                        is_flow_mode
+                        and matched_this_file
+                        and lifecycle_siblings_added < 3
+                        and any(
+                            cue in short.lower()
+                            for cue in ("transition_status", "mark_paid", "create_tickets", "confirm", "complete")
+                        )
+                        and short not in seen_hop_symbols
+                    )
+                    if short not in pending_symbols and not is_sibling_lifecycle:
+                        continue
+                    if short in pending_symbols:
+                        matched_this_file = True
+                    else:
+                        lifecycle_siblings_added += 1
                     if rel not in state.focus_files:
                         state.focus_files.append(rel)
-                    state.add_evidence(
-                        relative_path=rel,
-                        start_line=s_ln,
-                        end_line=min(e_ln, s_ln + 30),
-                        symbol_name=name,
-                        evidence_type=EvidenceType.SERVICE_CALL,
-                        reason=f"Called implementation `{name}` ({kind}).",
+                    state.trace(
+                        f"[Extract] Code `{name}` (`./{rel}:{s_ln}-{e_ln}`)"
                     )
-                    for idx in range(s_ln, min(len(lines), e_ln) + 1):
-                        layer = RelationshipAnalyzer.classify_line_evidence_type(
-                            lines[idx - 1]
+                    span_len = e_ln - s_ln
+                    if span_len <= 55:
+                        state.add_evidence(
+                            relative_path=rel,
+                            start_line=s_ln,
+                            end_line=e_ln,
+                            symbol_name=name,
+                            evidence_type=EvidenceType.SERVICE_CALL,
+                            reason=f"Called implementation `{name}` ({kind}).",
                         )
-                        if layer in {
-                            EvidenceType.DATABASE_OPERATION,
-                            EvidenceType.SERVICE_CALL,
-                        }:
+                    else:
+                        # Skip lengthy parameter lists/docstrings on long methods to highlight core flow logic
+                        body_start = s_ln
+                        doc_open = False
+                        for probe in range(s_ln + 1, min(e_ln, s_ln + 38) + 1):
+                            probe_txt = lines[probe - 1].strip()
+                            if '"""' in probe_txt or "'''" in probe_txt:
+                                quotes = probe_txt.count('"""') + probe_txt.count("'''")
+                                if quotes >= 2:
+                                    body_start = probe + 1
+                                    break
+                                if not doc_open:
+                                    doc_open = True
+                                else:
+                                    body_start = probe + 1
+                                    break
+                        state.add_evidence(
+                            relative_path=rel,
+                            start_line=body_start,
+                            end_line=min(e_ln, body_start + 52),
+                            symbol_name=name,
+                            evidence_type=EvidenceType.SERVICE_CALL,
+                            reason=f"Core implementation logic inside `{name}` ({kind}).",
+                        )
+                        if e_ln - body_start > 95:
+                            tail_start = max(body_start + 53, e_ln - 48)
                             state.add_evidence(
+                                relative_path=rel,
+                                start_line=tail_start,
+                                end_line=e_ln,
+                                symbol_name=name,
+                                evidence_type=EvidenceType.SERVICE_CALL,
+                                reason=f"Persistence and event completion inside `{name}`.",
+                            )
+                    db_hits = 0
+                    for idx in range(s_ln, min(len(lines), e_ln) + 1):
+                        if db_hits >= 2:
+                            break
+                        if (
+                            RelationshipAnalyzer.classify_line_evidence_type(
+                                lines[idx - 1]
+                            )
+                            == EvidenceType.DATABASE_OPERATION
+                        ):
+                            added = state.add_evidence(
                                 relative_path=rel,
                                 start_line=max(1, idx - 1),
                                 end_line=min(len(lines), idx + 2),
                                 symbol_name=name,
-                                evidence_type=layer,
-                                reason=f"Detected {layer.value.lower().replace('_', ' ')} inside `{name}` at line {idx}.",
+                                evidence_type=EvidenceType.DATABASE_OPERATION,
+                                reason=f"Detected database operation inside `{name}` at line {idx}.",
                             )
+                            if added:
+                                db_hits += 1
                     for sub_rel in artifacts.relationships:
                         if sub_rel.source_symbol == name and sub_rel.relationship_type in {
                             "delegates_to_service",
@@ -846,13 +1028,19 @@ class InvestigationExecutor:
                     ),
                 )
 
+        mw_total = 0
         for rel in files_to_scan:
+            if mw_total >= 6:
+                break
             lines = state.get_lines(rel)
             if not lines:
                 continue
+            mw_file_hits = 0
             for idx, line_text in enumerate(lines, start=1):
+                if mw_file_hits >= 2 or mw_total >= 6:
+                    break
                 if RelationshipAnalyzer.classify_line_evidence_type(line_text) == EvidenceType.MIDDLEWARE:
-                    state.add_evidence(
+                    added = state.add_evidence(
                         relative_path=rel,
                         start_line=max(1, idx - 1),
                         end_line=min(len(lines), idx + 4),
@@ -860,22 +1048,31 @@ class InvestigationExecutor:
                         evidence_type=EvidenceType.MIDDLEWARE,
                         reason=f"Auth/middleware/permission check in `{rel}` line {idx}.",
                     )
+                    if added:
+                        mw_file_hits += 1
+                        mw_total += 1
 
     def _op_find_response_and_errors(
         self, plan: InvestigationPlan, state: _ExecutionState
     ) -> None:
+        resp_total = 0
         for rel in state.focus_files[:8]:
+            if resp_total >= 6:
+                break
             lines = state.get_lines(rel)
             if not lines:
                 continue
+            resp_file_hits = 0
             for idx, line_text in enumerate(lines, start=1):
+                if resp_file_hits >= 2 or resp_total >= 6:
+                    break
                 layer = RelationshipAnalyzer.classify_line_evidence_type(line_text)
                 if layer in {
                     EvidenceType.RESPONSE,
                     EvidenceType.ERROR_HANDLER,
                     EvidenceType.CONDITION,
                 }:
-                    state.add_evidence(
+                    added = state.add_evidence(
                         relative_path=rel,
                         start_line=max(1, idx - 1),
                         end_line=min(len(lines), idx + 3),
@@ -883,6 +1080,9 @@ class InvestigationExecutor:
                         evidence_type=layer,
                         reason=f"{layer.value.lower().replace('_', ' ')} at `{rel}:{idx}`.",
                     )
+                    if added:
+                        resp_file_hits += 1
+                        resp_total += 1
 
     def _op_find_related_tests(
         self, plan: InvestigationPlan, state: _ExecutionState
@@ -1014,6 +1214,19 @@ class _ExecutionState:
         self.missing_information: list[str] = []
         self.limitations: list[str] = []
         self.project_overview_text: str | None = None
+        self._trace_queue: list[str] = []
+        self._seen_traces: set[str] = set()
+
+    def trace(self, msg: str) -> None:
+        cleaned = msg.strip()
+        if cleaned and cleaned not in self._seen_traces and len(self._seen_traces) < 80:
+            self._seen_traces.add(cleaned)
+            self._trace_queue.append(cleaned)
+
+    def drain_traces(self) -> list[str]:
+        items = list(self._trace_queue)
+        self._trace_queue.clear()
+        return items
 
     def get_lines(self, relative_path: str) -> list[str]:
         if relative_path in self.lines_cache:
@@ -1055,7 +1268,7 @@ class _ExecutionState:
         confidence: float = 0.95,
         confirmed: bool = True,
     ) -> EvidenceItem | None:
-        if len(self.evidence) >= 40:
+        if len(self.evidence) >= 75:
             return None
         lines = self.get_lines(relative_path)
         if not lines:

@@ -398,6 +398,7 @@ class ProjectContextEngine:
             config=self.config,
         )
 
+        await emit("[Intent] Analyzing request intent & extracting terms...")
         conv_hint = (
             history_messages[-1].get("content") if history_messages else None
         )
@@ -410,6 +411,11 @@ class ProjectContextEngine:
             conversation_context=conv_hint,
         )
         intent = decision.intent
+        terms_preview = ", ".join(intent.search_terms[:5])
+        await emit(
+            f"[Intent] {intent.intent.value} ({decision.strategy} -> {decision.tool_action.value})"
+            f"{f' | terms: {terms_preview}' if terms_preview else ''}"
+        )
 
         if selected_file_override and intent.intent == IntentType.GENERAL_QUESTION:
             intent = intent.model_copy(
@@ -457,7 +463,9 @@ class ProjectContextEngine:
             query, intent
         )
         if inv_type is not None and selected_file_override is None:
-            await emit("Understanding the question...")
+            await emit(
+                f"[Strategy] Launching {inv_type.value} pipeline on '{workspace_root.name}'"
+            )
             budget = ctx_mgr.compute_budget(
                 system_base_text=system_base_text,
                 history_messages=history_messages or [],
@@ -494,6 +502,10 @@ class ProjectContextEngine:
                 ),
                 budget.available_context_tokens,
             )
+            await emit(
+                f"[Context] Packed {len(inv_result.routes)} route(s), "
+                f"{len(inv_result.evidence)} excerpt(s) (~{used_tokens} tokens)"
+            )
             return ContextResponse(
                 intent=intent,
                 status=ContextStatus.COMPLETED,
@@ -515,7 +527,7 @@ class ProjectContextEngine:
         resolution: FileResolutionResult | None = None
         target_ref = selected_file_override or intent.relative_path or intent.filename
         if target_ref:
-            await emit(ContextStatus.RESOLVING_FILE.value)
+            await emit(f"[Explore] Resolving file `{target_ref}` in workspace...")
             resolution = await asyncio.to_thread(
                 self.resolve_file,
                 workspace_root,
@@ -680,7 +692,7 @@ class ProjectContextEngine:
 
         if resolved_rel is not None:
             try:
-                await emit(ContextStatus.ANALYZING_STRUCTURE.value)
+                await emit(f"[Read] Opening `./{resolved_rel}`...")
                 metadata = await asyncio.to_thread(
                     self.inspect_file, workspace_root, resolved_rel
                 )
@@ -704,8 +716,11 @@ class ProjectContextEngine:
                 file_chunks = await asyncio.to_thread(
                     chunk_mgr.chunk_file, workspace_root, resolved_rel, structure
                 )
+                await emit(
+                    f"[Analyze] `./{resolved_rel}` ({metadata.line_count} lines, "
+                    f"{len(structure.symbols)} symbols, {len(file_chunks)} chunks)"
+                )
 
-                await emit(ContextStatus.RETRIEVING_CHUNKS.value)
                 retrieval = retrieval_engine.retrieve_for_file(
                     workspace_root,
                     resolved_rel,
@@ -713,6 +728,12 @@ class ProjectContextEngine:
                     structure=structure,
                     chunks=file_chunks,
                 )
+                for rc in retrieval.all_ranked_chunks()[:4]:
+                    ch = rc.chunk
+                    await emit(
+                        f"[Extract] `./{ch.relative_path}:{ch.start_line}-{ch.end_line}` "
+                        f"({ch.symbol_name or ch.symbol_kind or 'block'})"
+                    )
 
                 if (
                     intent.intent == IntentType.EXPLAIN_SYMBOL
@@ -762,15 +783,23 @@ class ProjectContextEngine:
         else:
             # Cross-project search or full project architecture summary
             if intent.intent == IntentType.SUMMARIZE_PROJECT:
-                await emit(ContextStatus.ANALYZING_STRUCTURE.value)
+                await emit("[Explore] Scanning workspace layout and key configuration files...")
                 project_overview = await asyncio.to_thread(
                     collect_readonly_chat_context, workspace_root, max_source_chars=3600
                 )
 
-            await emit(ContextStatus.RETRIEVING_CHUNKS.value)
+            await emit(
+                f"[Explore] Searching workspace code for: {', '.join(intent.search_terms[:5]) or query.strip()[:40]}"
+            )
             retrieval = await asyncio.to_thread(
                 retrieval_engine.search_workspace, workspace_root, intent
             )
+            for rc in retrieval.all_ranked_chunks()[:5]:
+                ch = rc.chunk
+                await emit(
+                    f"[Extract] `./{ch.relative_path}:{ch.start_line}-{ch.end_line}` "
+                    f"({ch.symbol_name or ch.symbol_kind or 'chunk'}, score={rc.score})"
+                )
 
             # Refuse to send empty context to Ollama for code-search questions
             if (
@@ -794,7 +823,6 @@ class ProjectContextEngine:
                     intent_latency_ms=decision.latency_ms,
                 )
 
-        await emit(ContextStatus.SYNTHESIZING_ANSWER.value)
         context_block, used_tokens = ctx_mgr.assemble_context_block(
             workspace_root=workspace_root,
             intent=intent,
@@ -806,6 +834,7 @@ class ProjectContextEngine:
             project_overview=project_overview,
         )
         final_budget = budget.model_copy(update={"used_context_tokens": used_tokens})
+        await emit(f"[Context] Assembled {used_tokens} grounded context tokens")
 
         return ContextResponse(
             intent=intent,

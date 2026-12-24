@@ -549,6 +549,7 @@ def test_casual_api_work_queries_route_to_search_code_without_llm() -> None:
             "how the create order api work",
             "how create order endpoint works",
             "explain the refund route flow",
+            "how order will placed from starting to end",
         ):
             decision = await detector.detect_hybrid(query, ollama_client=client)
             assert decision.intent.intent == IntentType.SEARCH_CODE
