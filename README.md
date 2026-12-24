@@ -124,6 +124,40 @@ EWW Gravity includes an **Investigation Planner & Code Flow Analysis Engine** (`
 
 ---
 
+## 24. Repository Structural Indexing & Code Intelligence Foundation (Phase 16)
+
+EWW Gravity includes a persistent, incremental **Repository Structural Indexing** engine (`ewwgravity/context_engine/indexing/`) inside the shared workspace SQLite database (`.ewwgravity/history.db`).
+
+### Capabilities
+
+1. **Workspace-Confined File Discovery (`FileDiscovery`)**
+   - Recursively indexes workspace-relative files while excluding `.git`, `.venv`, `node_modules`, `__pycache__`, `dist`, `build`, `coverage`, `.next`, `.nuxt`, `vendor`, `.gradle`, and configurable exclusions.
+   - Blocks traversal, external symlinks, binary files, oversized files, and sensitive files (`.env`, private keys, credentials); `.env.example` templates are skipped if real secret patterns appear.
+2. **SHA-256 Incremental Indexing (`RepositoryIndexer`)**
+   - Tracks `content_hash`, `size_bytes`, `modified_timestamp`, `parser_version`, and `schema_version` rather than relying on `mtime` alone.
+   - Parses only new, modified, or errored files in atomic batches (`batch_size=50`), cleans up deleted files and their symbols/imports/calls/routes, and supports cancellation via `cancel_event`.
+3. **Language-Aware Parsers (`ParserRegistry`)**
+   - **Python (`PythonASTParser`)**: Stdlib AST extraction of classes, nested classes/functions, methods, `@property`, async functions, parameters, return annotations, decorators, constants, type aliases, imports (internal/stdlib/external/dynamic), call expressions, and FastAPI/Flask/Django routes (with partial regex fallback on syntax errors).
+   - **JavaScript & TypeScript (`JSAndTSParser`)**: Extracts classes, methods, functions/arrow helpers, interfaces, enums, type aliases, constants, relative/package ES6 & CommonJS imports, call expressions, and Express/NestJS routes.
+   - **Go, Rust, Java, C#, PHP, C/C++ (`SystemsBraceParser`)**: Extracts structs/classes/interfaces/enums/functions/methods, imports, and Go/Spring route declarations cleanly without forcing Python AST onto non-Python source.
+   - Unsupported extensions retain metadata (`IndexStatus.UNSUPPORTED`) cleanly without crashing.
+4. **Scope- & Import-Aware Call Resolution**
+   - Resolves call expressions using local scope, `self` class members, and resolved file imports instead of merging identically named functions across modules. Dynamic dispatch (`getattr`) and ambiguous multi-definition calls are marked explicitly rather than fabricated.
+5. **SQLite Schema & Repository Map (`RepositoryIndexStore`, `RepositoryMapGenerator`)**
+   - Persists normalized `repository_index_metadata`, `indexed_files`, `symbols`, `imports`, `symbol_references`, `call_relationships`, `api_routes`, and `parser_errors` tables scoped strictly by `workspace_root`.
+   - Builds filterable (`directory`, `language`, `module`, `symbol`, `route`) token-budgeted `RepositoryMap` summaries and verifies freshness on disk (`verify_location_freshness`) before trusting indexed line ranges.
+
+### TUI Command & Offline Operation
+
+```text
+> /index          # Incremental structural index update with live TUI progress & stats
+> /index full     # Full clean re-index of the active workspace
+```
+
+Deterministic indexing operates completely offline without requiring Ollama.
+
+---
+
 ## Development & Verification
 
 ```powershell

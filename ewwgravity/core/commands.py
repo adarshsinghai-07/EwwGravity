@@ -15,6 +15,7 @@ class CommandName(StrEnum):
     AGENT = "agent"
     HELP = "help"
     STATUS = "status"
+    INDEX = "index"
     RESUME = "resume"
     CLEANUP = "cleanup"
     CANCEL = "cancel"
@@ -35,6 +36,7 @@ _COMMAND_MAP: dict[str, CommandName] = {
     "agent": CommandName.AGENT,
     "help": CommandName.HELP,
     "status": CommandName.STATUS,
+    "index": CommandName.INDEX,
     "resume": CommandName.RESUME,
     "cleanup": CommandName.CLEANUP,
     "cancel": CommandName.CANCEL,
@@ -89,6 +91,7 @@ def format_help_text() -> str:
         "  /agent [instruction]  Switch to Agent Mode for coding tasks.\n"
         "  /help                 Display available commands.\n"
         "  /status               Display current mode, workspace, and session info.\n"
+        "  /index [full]         Index or incrementally refresh repository structure.\n"
         "  /resume               Inspect unfinished tasks from a previous session.\n"
         "  /cleanup              Safely delete EWW_GRAVITY_PLAN.md after completion.\n"
         "  /cancel               Cancel a pending plan without deleting the plan file.\n"

@@ -52,6 +52,25 @@ if TYPE_CHECKING:
     from ewwgravity.database.storage import WorkflowStorage
 
 
+def format_repository_index_stats(stats: object) -> str:
+    """Format Phase 16 repository indexing statistics for terminal/TUI display."""
+    return "\n".join(
+        [
+            f"Repository Index ({getattr(stats, 'workspace_root', '')}):",
+            f"  Total eligible files:         {getattr(stats, 'total_eligible_files', 0)}",
+            f"  Newly indexed files:          {getattr(stats, 'newly_indexed_files', 0)}",
+            f"  Modified files:               {getattr(stats, 'modified_files', 0)}",
+            f"  Unchanged files:              {getattr(stats, 'unchanged_files', 0)}",
+            f"  Deleted files:                {getattr(stats, 'deleted_files', 0)}",
+            f"  Extracted symbols:            {getattr(stats, 'extracted_symbols', 0)}",
+            f"  Resolved imports:             {getattr(stats, 'resolved_imports', 0)}",
+            f"  Discovered call relationships:{getattr(stats, 'call_relationships', 0)}",
+            f"  Discovered API routes:        {getattr(stats, 'api_routes', 0)}",
+            f"  Parsing errors:               {getattr(stats, 'parsing_errors', 0)}",
+        ]
+    )
+
+
 class ModeResponse(BaseModel):
     """Result returned after handling a command or user message."""
 
@@ -578,6 +597,14 @@ class ModeManager:
 
         return None, None
 
+    def extract_index_request(self, raw_text: str) -> tuple[bool, bool]:
+        """Return ``(is_index_cmd, full_reindex)`` when user invokes ``/index``."""
+        parsed = parse_input(raw_text)
+        if parsed is None or parsed.name != CommandName.INDEX:
+            return False, False
+        full_flag = "full" in parsed.argument.lower() or "rebuild" in parsed.argument.lower()
+        return True, full_flag
+
     def handle_input(self, raw_text: str) -> ModeResponse:
         """Parse and dispatch either a slash command or a normal user input."""
         stripped = raw_text.strip()
@@ -696,6 +723,23 @@ class ModeManager:
             return ModeResponse(
                 mode=self.context.mode,
                 message=help_text,
+                role=MessageRole.SYSTEM,
+            )
+
+        if command == CommandName.INDEX:
+            from ewwgravity.context_engine.indexing import RepositoryIndexer
+
+            full_reindex = "full" in argument.lower()
+            stats = RepositoryIndexer().index_workspace_sync(
+                self.context.workspace_path, full_reindex=full_reindex
+            )
+            msg = format_repository_index_stats(stats)
+            self.session.add_message(
+                MessageRole.SYSTEM, msg, self.context.mode
+            )
+            return ModeResponse(
+                mode=self.context.mode,
+                message=msg,
                 role=MessageRole.SYSTEM,
             )
 

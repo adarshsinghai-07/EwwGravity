@@ -10,6 +10,17 @@ from ewwgravity.context_engine.chunk_manager import ChunkManager
 from ewwgravity.context_engine.code_analyzer import CodeAnalyzer
 from ewwgravity.context_engine.exceptions import ContextEngineError
 from ewwgravity.context_engine.file_resolver import FileResolver
+from ewwgravity.context_engine.indexing.models import (
+    ApiRouteRecord,
+    ImportRecord,
+    IndexedSymbol,
+    IndexedSymbolKind,
+    SymbolReference,
+)
+from ewwgravity.context_engine.indexing.models import (
+    CallRelationship as IndexedCallRelationship,
+)
+from ewwgravity.context_engine.indexing.store import RepositoryIndexStore
 from ewwgravity.context_engine.models import (
     CodeChunk,
     DetectedIntent,
@@ -196,6 +207,105 @@ class RetrievalEngine:
             uncertain_matches=uncertain[:4],
             missing_symbol=missing_symbol,
             warnings=warnings,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 16 Structured Repository Index Retrieval Interfaces
+    # ------------------------------------------------------------------
+
+    def search_indexed_symbols(
+        self,
+        workspace_root: Path | str,
+        query: str,
+        *,
+        kind: IndexedSymbolKind | None = None,
+        limit: int = 50,
+    ) -> list[IndexedSymbol]:
+        """Search indexed symbol definitions inside workspace_root."""
+        return RepositoryIndexStore(workspace_root).search_symbols(
+            query=query, kind=kind, limit=limit
+        )
+
+    def find_indexed_definition(
+        self,
+        workspace_root: Path | str,
+        symbol_name: str,
+        *,
+        file_path: str | None = None,
+    ) -> list[IndexedSymbol]:
+        """Locate exact indexed definitions matching ``symbol_name``."""
+        matches = RepositoryIndexStore(workspace_root).search_symbols(
+            query=symbol_name, file_path=file_path, limit=100
+        )
+        return [
+            s
+            for s in matches
+            if s.name == symbol_name or s.qualified_name == symbol_name
+        ]
+
+    def find_indexed_references(
+        self, workspace_root: Path | str, symbol_name: str
+    ) -> list[SymbolReference]:
+        """Find indexed symbol usages inside workspace_root."""
+        return RepositoryIndexStore(workspace_root).find_references(symbol_name)
+
+    def get_indexed_imports(
+        self, workspace_root: Path | str, *, source_file: str | None = None
+    ) -> list[ImportRecord]:
+        """Return persisted import records for the workspace or a single file."""
+        return RepositoryIndexStore(workspace_root).get_imports(
+            source_file=source_file
+        )
+
+    def find_indexed_callers(
+        self,
+        workspace_root: Path | str,
+        symbol_name: str,
+        *,
+        target_file: str | None = None,
+    ) -> list[IndexedCallRelationship]:
+        """Return indexed caller relationships targeting ``symbol_name``."""
+        return RepositoryIndexStore(workspace_root).find_callers(
+            symbol_name, target_file=target_file
+        )
+
+    def find_indexed_callees(
+        self,
+        workspace_root: Path | str,
+        caller_symbol: str,
+        *,
+        caller_file: str | None = None,
+    ) -> list[IndexedCallRelationship]:
+        """Return indexed callee relationships originating from ``caller_symbol``."""
+        return RepositoryIndexStore(workspace_root).find_callees(
+            caller_symbol, caller_file=caller_file
+        )
+
+    def find_indexed_routes(
+        self,
+        workspace_root: Path | str,
+        *,
+        path_filter: str | None = None,
+        method_filter: str | None = None,
+    ) -> list[ApiRouteRecord]:
+        """Return framework-discovered API routes stored in the index."""
+        return RepositoryIndexStore(workspace_root).find_routes(
+            path_filter=path_filter, method_filter=method_filter
+        )
+
+    def get_module_dependencies(
+        self, workspace_root: Path | str, relative_path: str
+    ) -> list[str]:
+        """Return sorted unique resolved internal module dependencies for ``relative_path``."""
+        imports = RepositoryIndexStore(workspace_root).get_imports(
+            source_file=relative_path
+        )
+        return sorted(
+            {
+                imp.resolved_target_file
+                for imp in imports
+                if imp.resolved_target_file is not None
+            }
         )
 
     def _prioritize_workspace_files(

@@ -1086,6 +1086,7 @@ class ExplorerAgent:
         client: OllamaClient | None = None,
         *,
         on_progress: ProgressCallback | None = None,
+        use_repository_index: bool = True,
     ) -> ProjectAnalysisReport:
         """Perform bounded read-only inspection and return a structured report."""
 
@@ -1134,6 +1135,19 @@ class ExplorerAgent:
         ) = await asyncio.to_thread(scanner.scan, workspace_root)
 
         await notify("Identifying project files.")
+        if use_repository_index:
+            from ewwgravity.context_engine.indexing import (
+                RepositoryIndexer,
+                RepositoryIndexStore,
+            )
+
+            idx_store = RepositoryIndexStore(workspace_root)
+            if idx_store.get_metadata() is not None:
+                await notify("Refreshing incremental repository index.")
+                await RepositoryIndexer().index_workspace(
+                    workspace_root, store=idx_store
+                )
+
         important_files = [f.relative_path for f in files if f.is_important]
         test_files = [
             f.relative_path

@@ -39,7 +39,7 @@ from ewwgravity.agents.planner import PlannerAgent, PlannerError
 from ewwgravity.agents.testing import TestingAgent, format_testing_report
 from ewwgravity.context_engine import ContextStatus
 from ewwgravity.core.context import AppContext, create_app_context
-from ewwgravity.core.modes import ModeManager
+from ewwgravity.core.modes import ModeManager, format_repository_index_stats
 from ewwgravity.core.ollama_client import (
     OllamaClient,
     OllamaConnectionError,
@@ -322,6 +322,13 @@ class EWWGravityApp(App[None]):
             await self._mount_paginated_source_entry(prompt_text, next_page)
             return
 
+        is_index_cmd, full_reindex = self.mode_manager.extract_index_request(
+            prompt_text
+        )
+        if is_index_cmd:
+            await self._start_repository_index(prompt_text, full_reindex=full_reindex)
+            return
+
         chat_message, switch_response = self.mode_manager.extract_chat_stream_request(
             prompt_text
         )
@@ -379,6 +386,73 @@ class EWWGravityApp(App[None]):
         approved_task = self.mode_manager.consume_approved_task_for_execution()
         if approved_task is not None:
             await self._start_implementation(approved_task)
+
+    async def _start_repository_index(
+        self, raw_prompt: str, *, full_reindex: bool = False
+    ) -> None:
+        """Index the active workspace asynchronously without blocking the UI."""
+        conversation_log = self.query_one("#conversation-log", Vertical)
+        for placeholder in conversation_log.query("#conversation-empty"):
+            placeholder.remove()
+
+        indicator = Static(
+            "Discovering project files...",
+            classes="generating-indicator",
+        )
+        response_widget = Static("", classes="system-notification")
+        entry = Vertical(
+            Static(f"> {raw_prompt}", classes="user-prompt"),
+            indicator,
+            response_widget,
+            classes="conversation-entry",
+        )
+        await conversation_log.mount(entry)
+
+        main_scroll = self.query_one("#main-scroll", VerticalScroll)
+        main_scroll.scroll_end(animate=False)
+
+        self.run_worker(
+            self._run_repository_index_worker(
+                full_reindex, indicator, response_widget
+            ),
+            exclusive=True,
+            group="repo-index",
+        )
+
+    async def _run_repository_index_worker(
+        self,
+        full_reindex: bool,
+        indicator: Static,
+        response_widget: Static,
+    ) -> None:
+        """Execute incremental RepositoryIndexer in background worker."""
+        main_scroll = self.query_one("#main-scroll", VerticalScroll)
+
+        async def on_progress(stage: str) -> None:
+            indicator.update(stage)
+
+        try:
+            stats = await self.mode_manager.context_engine.index_repository(
+                self.context.workspace_path,
+                full_reindex=full_reindex,
+                progress_callback=on_progress,
+            )
+            summary = format_repository_index_stats(stats)
+            self.session.add_message(
+                MessageRole.SYSTEM, summary, self.context.mode
+            )
+            response_widget.update(summary)
+        except asyncio.CancelledError:
+            if indicator.is_mounted:
+                await indicator.remove()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            response_widget.set_classes("error-note")
+            response_widget.update(f"Repository indexing failed: {exc}")
+        finally:
+            if indicator.is_mounted:
+                await indicator.remove()
+            main_scroll.scroll_end(animate=False)
 
     async def _start_chat_stream(
         self,

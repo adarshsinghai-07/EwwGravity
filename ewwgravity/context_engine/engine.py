@@ -22,6 +22,14 @@ from ewwgravity.context_engine.file_reader import (
     read_lines_range,
 )
 from ewwgravity.context_engine.file_resolver import FileResolver
+from ewwgravity.context_engine.indexing import (
+    IndexConfig,
+    RepositoryIndexer,
+    RepositoryIndexStats,
+    RepositoryIndexStore,
+    RepositoryMap,
+    RepositoryMapGenerator,
+)
 from ewwgravity.context_engine.intent import (
     IntentConfig,
     IntentDetector,
@@ -70,6 +78,7 @@ class ProjectContextEngine:
         enable_persistent_cache: bool = True,
         large_file_line_threshold: int = 800,
         intent_config: IntentConfig | None = None,
+        index_config: IndexConfig | None = None,
     ) -> None:
         self.config = explorer_config or ExplorerConfig()
         self.storage = storage
@@ -82,8 +91,11 @@ class ProjectContextEngine:
         self.investigation_pipeline = InvestigationPipeline(
             explorer_config=self.config
         )
+        self.repository_indexer = RepositoryIndexer(config=index_config)
+        self.repository_map_generator = RepositoryMapGenerator()
         self.last_routing_decision: RoutingDecision | None = None
         self.last_investigation_result: InvestigationResult | None = None
+        self.last_index_stats: RepositoryIndexStats | None = None
         self._metadata_cache: dict[tuple[Path, str], FileMetadata] = {}
         self._chunk_summary_memory_cache: dict[
             tuple[str, str, str, str], ChunkSummary
@@ -279,6 +291,65 @@ class ProjectContextEngine:
         )
         self.last_investigation_result = result
         return result
+
+    async def index_repository(
+        self,
+        workspace_root: Path | str,
+        *,
+        full_reindex: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> RepositoryIndexStats:
+        """Index or incrementally update the repository structural index."""
+        stats = await self.repository_indexer.index_workspace(
+            workspace_root,
+            full_reindex=full_reindex,
+            store=RepositoryIndexStore(workspace_root),
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
+        self.last_index_stats = stats
+        return stats
+
+    def get_repository_map(
+        self,
+        workspace_root: Path | str,
+        *,
+        directory: str | None = None,
+        language: str | None = None,
+        module: str | None = None,
+        symbol: str | None = None,
+        route: str | None = None,
+        max_tokens: int = 1200,
+    ) -> RepositoryMap:
+        """Generate a filterable, token-budget-aware repository map from SQLite."""
+        return self.repository_map_generator.generate(
+            workspace_root,
+            directory=directory,
+            language=language,
+            module=module,
+            symbol=symbol,
+            route=route,
+            max_tokens=max_tokens,
+        )
+
+    def verify_indexed_location(
+        self,
+        workspace_root: Path | str,
+        relative_path: str,
+        start_line: int,
+        end_line: int,
+        *,
+        refresh_if_stale: bool = True,
+    ) -> tuple[bool, str]:
+        """Confirm indexed file existence, content hash freshness, and line range."""
+        return self.repository_indexer.verify_location_freshness(
+            workspace_root,
+            relative_path,
+            start_line,
+            end_line,
+            refresh_if_stale=refresh_if_stale,
+        )
 
     async def prepare_context(
         self,

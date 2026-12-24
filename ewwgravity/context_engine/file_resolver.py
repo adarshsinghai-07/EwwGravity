@@ -251,6 +251,30 @@ class FileResolver:
                     suggestions.append(path)
         return suggestions[:5]
 
+    def resolve_symbol_files(
+        self, workspace_root: Path | str, symbol_name: str
+    ) -> list[str]:
+        """Look up candidate files defining ``symbol_name`` from the structural index."""
+        from ewwgravity.context_engine.indexing.store import RepositoryIndexStore
+
+        root = Path(workspace_root).resolve()
+        store = RepositoryIndexStore(root)
+        hits = store.search_symbols(query=symbol_name, limit=25)
+        verified_paths: list[str] = []
+        seen: set[str] = set()
+        for sym in hits:
+            if sym.name.lower() != symbol_name.lower():
+                continue
+            if sym.file_path in seen:
+                continue
+            try:
+                safe_resolve_workspace_file(root, sym.file_path, config=self.config)
+            except (FileResolutionError, SensitiveFileAccessError, WorkspaceBoundaryError):
+                continue
+            seen.add(sym.file_path)
+            verified_paths.append(sym.file_path)
+        return verified_paths
+
     @staticmethod
     def format_ambiguous_message(relative_paths: list[str]) -> str:
         """Format the interactive selection prompt for multiple matching files."""

@@ -20,6 +20,7 @@ from ewwgravity.context_engine.file_reader import (
     safe_resolve_workspace_file,
 )
 from ewwgravity.context_engine.file_resolver import FileResolver
+from ewwgravity.context_engine.indexing.store import RepositoryIndexStore
 from ewwgravity.context_engine.investigation.models import (
     CodeRelationship,
     EvidenceItem,
@@ -91,9 +92,13 @@ class InvestigationExecutor:
                 progress_events=progress_events,
             )
 
-        workspace_files = self.file_resolver.list_workspace_files(root)[
-            : plan.max_files_to_scan
-        ]
+        index_store = RepositoryIndexStore(root)
+        indexed_files_map = index_store.get_indexed_files()
+        workspace_files = (
+            sorted(indexed_files_map.keys())[: plan.max_files_to_scan]
+            if indexed_files_map
+            else self.file_resolver.list_workspace_files(root)[: plan.max_files_to_scan]
+        )
         state = _ExecutionState(
             root=root,
             workspace_files=workspace_files,
