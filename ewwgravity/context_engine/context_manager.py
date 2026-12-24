@@ -293,6 +293,8 @@ class ContextManager:
                 "Grounding rules:\n"
                 "- Base your answer strictly on the retrieved file evidence below.\n"
                 "- Cite exact relative file paths and line ranges (e.g., main.py:10-42).\n"
+                "- ONLY mention files, classes, and functions that appear verbatim below.\n"
+                "- NEVER invent or assume unshown files or generic boilerplate modules.\n"
                 "- If a symbol or detail is missing from the retrieved context, say so clearly."
             ),
         ]
@@ -337,11 +339,20 @@ class ContextManager:
                 sections.append("\n".join(summary_lines))
 
         if retrieval is not None and remaining > 80:
-            ranked_chunks = retrieval.all_ranked_chunks()[: self.max_chunks_in_prompt]
+            ranked_chunks = retrieval.all_ranked_chunks()[
+                : max(24, self.max_chunks_in_prompt)
+            ]
             selected_text = self._pack_ranked_chunks(ranked_chunks, remaining)
             if selected_text:
                 sections.append(selected_text)
                 used_tokens += self.estimator.estimate_text(selected_text, is_code=True)
+
+        if retrieval is not None and retrieval.all_ranked_chunks():
+            sections.append(
+                "STRICT CITATION REMINDER: Cite ONLY exact file paths, classes, functions, "
+                "and routes visible in RETRIEVED CODE SECTIONS above. Never write hypothetical "
+                "or placeholder example code as if it exists in the project."
+            )
 
         block = "\n\n".join(sections)
         return block, min(used_tokens, available_tokens)
@@ -353,9 +364,26 @@ class ContextManager:
         if not ranked_chunks or token_budget <= 50:
             return ""
         blocks: list[str] = ["RETRIEVED CODE SECTIONS:"]
-        remaining = token_budget - 16
+        remaining = token_budget - 64
         included = 0
+        # Pass 1: diversify across distinct files first (up to 2 chunks per file max).
+        per_file_counts: dict[str, int] = {}
+        seen_ids: set[str] = set()
+        per_file_picked: list[RankedChunk] = []
         for rc in ranked_chunks:
+            path = rc.chunk.relative_path
+            if per_file_counts.get(path, 0) == 0:
+                per_file_counts[path] = 1
+                seen_ids.add(rc.chunk.chunk_id)
+                per_file_picked.append(rc)
+        for rc in ranked_chunks:
+            path = rc.chunk.relative_path
+            if rc.chunk.chunk_id not in seen_ids and per_file_counts.get(path, 0) < 2:
+                per_file_counts[path] = per_file_counts.get(path, 0) + 1
+                seen_ids.add(rc.chunk.chunk_id)
+                per_file_picked.append(rc)
+
+        for rc in per_file_picked:
             ch = rc.chunk
             numbered = self._number_lines(ch.content, ch.start_line)
             snippet = (

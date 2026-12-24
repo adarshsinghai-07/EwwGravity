@@ -564,3 +564,63 @@ def test_tui_ambiguous_file_disambiguation_flow(tmp_path: Path) -> None:
             assert "backend_main" in recorded_system_prompts[0]
 
     asyncio.run(scenario())
+
+
+def test_fuzzy_search_prioritizes_app_code_and_blocks_zero_evidence_llm(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "alembic" / "versions").mkdir(parents=True)
+    (tmp_path / "alembic" / "versions" / "001_tenant.py").write_text(
+        "def upgrade():\n    pass\n", encoding="utf-8"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_tenant.py").write_text(
+        "def test_tenant_create():\n    assert True\n", encoding="utf-8"
+    )
+    (tmp_path / "app" / "models").mkdir(parents=True)
+    (tmp_path / "app" / "models" / "tenant.py").write_text(
+        "class Tenant:\n    status = 'ACTIVE'\n", encoding="utf-8"
+    )
+    (tmp_path / "app" / "services").mkdir(parents=True)
+    (tmp_path / "app" / "services" / "tenant_service.py").write_text(
+        "def create_tenant(name: str) -> dict:\n    return {'name': name}\n",
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        llm_called = False
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal llm_called
+            llm_called = True
+            return httpx.Response(500)
+
+        engine = ProjectContextEngine(enable_persistent_cache=False)
+        context = create_app_context(workspace_path=tmp_path)
+        client = _build_client_unused = _build_mock_client(handler)
+        _ = _build_client_unused
+
+        # 1. Typo "tenante" expands to "tenant" and ranks app/ source above alembic & tests
+        res_typo = await engine.prepare_context(
+            "Find where tenante is handled across the project",
+            context=context,
+            ollama_client=client,
+        )
+        assert res_typo.requires_llm is True
+        assert res_typo.retrieval is not None
+        top_paths = [rc.chunk.relative_path for rc in res_typo.retrieval.direct_matches]
+        assert top_paths[0].startswith("app/")
+        assert "app/models/tenant.py" in res_typo.system_context_block
+        assert "app/services/tenant_service.py" in res_typo.system_context_block
+
+        # 2. Zero matching files refuses to send empty context to Ollama (zero hallucination)
+        res_none = await engine.prepare_context(
+            "Find where nonexistent_quantum_module is initialized",
+            context=context,
+            ollama_client=client,
+        )
+        assert res_none.requires_llm is False
+        assert llm_called is False
+        assert "no matching source files" in (res_none.direct_reply or "").lower()
+
+    asyncio.run(scenario())

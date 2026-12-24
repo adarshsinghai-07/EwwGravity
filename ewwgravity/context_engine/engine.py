@@ -772,6 +772,28 @@ class ProjectContextEngine:
                 retrieval_engine.search_workspace, workspace_root, intent
             )
 
+            # Refuse to send empty context to Ollama for code-search questions
+            if (
+                intent.intent == IntentType.SEARCH_CODE
+                and not retrieval.all_ranked_chunks()
+            ):
+                terms_str = ", ".join(intent.search_terms) or query.strip()
+                return ContextResponse(
+                    intent=intent,
+                    status=ContextStatus.COMPLETED,
+                    retrieval=retrieval,
+                    direct_reply=(
+                        f"No matching source files or symbols were found in '{workspace_root}' "
+                        f"for: {terms_str}.\n"
+                        "Please verify spelling or ask about a specific filename or relative path."
+                    ),
+                    progress_events=progress_events,
+                    requires_llm=False,
+                    intent_strategy=decision.strategy,
+                    tool_action=decision.tool_action.value,
+                    intent_latency_ms=decision.latency_ms,
+                )
+
         await emit(ContextStatus.SYNTHESIZING_ANSWER.value)
         context_block, used_tokens = ctx_mgr.assemble_context_block(
             workspace_root=workspace_root,
